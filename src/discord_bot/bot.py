@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 import re
@@ -118,11 +119,16 @@ def build_bot() -> commands.Bot:
     intents.voice_states = True
     answer_service = AnswerService()
     guild_commands_synced: set[int] = set()
+    command_templates: list[app_commands.Command] = []
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
-            commands_synced = await self.tree.sync()
-            logger.info("Synchronized %s global command(s).", len(commands_synced))
+            command_templates.extend(
+                copy.copy(command) for command in self.tree.get_commands()
+            )
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+            logger.info("Removed global command copies; commands are server-only.")
 
         async def close(self) -> None:
             await voice_output.close()
@@ -136,8 +142,9 @@ def build_bot() -> commands.Bot:
     async def sync_guild_commands(guild: discord.Guild) -> None:
         if guild.id in guild_commands_synced:
             return
-        bot.tree.copy_global_to(guild=guild)
         try:
+            for command in command_templates:
+                bot.tree.add_command(copy.copy(command), guild=guild)
             commands_synced = await bot.tree.sync(guild=guild)
         except discord.HTTPException as error:
             logger.warning(

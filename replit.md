@@ -11,7 +11,7 @@ A Python Discord bot that answers questions in Spanish with an original, dryly s
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
 - `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
 - Required secrets: `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`
-- Slash commands are synced globally and to each joined server at startup.
+- Slash commands are synced only to joined servers to avoid duplicate global entries.
 
 ## Stack
 
