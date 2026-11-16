@@ -63,11 +63,21 @@ def _announcement_channel(guild: discord.Guild) -> discord.TextChannel | None:
             return None
         return channel if isinstance(channel, discord.TextChannel) else None
 
-    return next(
+    exact_match = next(
         (
             channel
             for channel in guild.text_channels
             if channel.name.casefold() == "general"
+        ),
+        None,
+    )
+    if exact_match is not None:
+        return exact_match
+    return next(
+        (
+            channel
+            for channel in guild.text_channels
+            if "general" in channel.name.casefold()
         ),
         None,
     )
@@ -107,27 +117,12 @@ def build_bot() -> commands.Bot:
     intents.message_content = True
     intents.voice_states = True
     answer_service = AnswerService()
+    guild_commands_synced: set[int] = set()
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
-            guild_id = os.getenv("DISCORD_GUILD_ID")
-            if guild_id:
-                try:
-                    guild = discord.Object(id=int(guild_id))
-                except ValueError as error:
-                    raise RuntimeError("DISCORD_GUILD_ID debe ser un número.") from error
-                self.tree.copy_global_to(guild=guild)
-                commands_synced = await self.tree.sync(guild=guild)
-                logger.info(
-                    "Synchronized %s command(s) to the test server.",
-                    len(commands_synced),
-                )
-            else:
-                commands_synced = await self.tree.sync()
-                logger.info(
-                    "Synchronized %s global command(s).",
-                    len(commands_synced),
-                )
+            commands_synced = await self.tree.sync()
+            logger.info("Synchronized %s global command(s).", len(commands_synced))
 
         async def close(self) -> None:
             await voice_output.close()
@@ -137,6 +132,24 @@ def build_bot() -> commands.Bot:
     bot = SarcasticBot(command_prefix="!", intents=intents)
     voice_output = VoiceOutput(bot, answer_service)
     guild_voice_locks: dict[int, asyncio.Lock] = {}
+
+    async def sync_guild_commands(guild: discord.Guild) -> None:
+        if guild.id in guild_commands_synced:
+            return
+        bot.tree.copy_global_to(guild=guild)
+        try:
+            commands_synced = await bot.tree.sync(guild=guild)
+        except discord.HTTPException as error:
+            logger.warning(
+                "Could not sync commands to a server (HTTP %s).",
+                error.status,
+            )
+            return
+        guild_commands_synced.add(guild.id)
+        logger.info(
+            "Synchronized %s command(s) to a server for immediate visibility.",
+            len(commands_synced),
+        )
 
     async def join_voice_channel(
         guild: discord.Guild,
@@ -156,7 +169,7 @@ def build_bot() -> commands.Bot:
             connected = await channel.connect(
                 timeout=30.0,
                 reconnect=True,
-                self_deaf=True,
+                self_deaf=False,
             )
             return connected, True
 
@@ -166,8 +179,14 @@ def build_bot() -> commands.Bot:
 
     @bot.event
     async def on_ready() -> None:
+        for guild in bot.guilds:
+            await sync_guild_commands(guild)
         if bot.user is not None:
             logger.info("Connected as %s (ID: %s).", bot.user.name, bot.user.id)
+
+    @bot.event
+    async def on_guild_join(guild: discord.Guild) -> None:
+        await sync_guild_commands(guild)
 
     @bot.tree.command(
         name="preguntar",

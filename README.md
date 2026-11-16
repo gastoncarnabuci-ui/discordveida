@@ -23,7 +23,6 @@ Los siguientes valores deben guardarse en **Secrets**, nunca en el código ni en
 
 Opcional:
 
-- `DISCORD_GUILD_ID`: ID numérico de un servidor de pruebas. Si se configura, `/preguntar` se sincroniza allí para probarlo más rápido. Sin este valor, se sincroniza como comando global y Discord puede tardar en mostrarlo.
 - `VOICE_AUTOJOIN_ROLE_NAME`: nombre del rol autorizado para activar la entrada automática; por defecto `Owners:purple_heart:`.
 - `VOICE_AUTOJOIN_ROLE_ID`: opcional, ID del rol si prefieres una referencia estable al nombre.
 - `VOICE_ANNOUNCEMENT_CHANNEL_ID`: opcional, ID del canal de avisos. Si no se configura, el bot busca `#general`.
@@ -47,4 +46,4 @@ El workflow **Discord Bot** mantiene el bot conectado. También puedes iniciarlo
 uv run python -m discord_bot
 ```
 
-Si usas un servidor de pruebas, configura `DISCORD_GUILD_ID` como variable de entorno normal y reinicia el workflow. No compartas ninguno de los tokens.
+Los comandos se sincronizan directamente con cada servidor al iniciar para que aparezcan enseguida. No compartas ninguno de los tokens.
