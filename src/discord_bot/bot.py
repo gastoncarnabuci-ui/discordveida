@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from .ai import AnswerService, UserCooldown
+from .voice import VoiceOutput
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -16,6 +19,7 @@ logging.basicConfig(
 logger = logging.getLogger("discord_answers_bot")
 
 MAX_REPLY_LENGTH = 1900
+DEFAULT_AUTOJOIN_ROLE_NAME = "Owners:purple_heart:"
 
 
 def format_reply(text: str) -> str:
@@ -26,9 +30,82 @@ def format_reply(text: str) -> str:
     return text[: MAX_REPLY_LENGTH - 1].rstrip() + "…"
 
 
+def _normalize_role_name(name: str) -> str:
+    name = name.casefold().replace(":purple_heart:", "purpleheart").replace("💜", "purpleheart")
+    return re.sub(r"[^a-z0-9]", "", name)
+
+
+def _has_owner_role(member: discord.Member) -> bool:
+    configured_id = os.getenv("VOICE_AUTOJOIN_ROLE_ID")
+    if configured_id:
+        try:
+            role_id = int(configured_id)
+            if any(role.id == role_id for role in member.roles):
+                return True
+        except ValueError:
+            logger.warning("VOICE_AUTOJOIN_ROLE_ID must be a numeric Discord role ID.")
+
+    configured_name = os.getenv(
+        "VOICE_AUTOJOIN_ROLE_NAME",
+        DEFAULT_AUTOJOIN_ROLE_NAME,
+    )
+    expected_name = _normalize_role_name(configured_name)
+    return any(_normalize_role_name(role.name) == expected_name for role in member.roles)
+
+
+def _announcement_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    configured_id = os.getenv("VOICE_ANNOUNCEMENT_CHANNEL_ID")
+    if configured_id:
+        try:
+            channel = guild.get_channel(int(configured_id))
+        except ValueError:
+            logger.warning("VOICE_ANNOUNCEMENT_CHANNEL_ID must be numeric.")
+            return None
+        return channel if isinstance(channel, discord.TextChannel) else None
+
+    return next(
+        (
+            channel
+            for channel in guild.text_channels
+            if channel.name.casefold() == "general"
+        ),
+        None,
+    )
+
+
+async def _announce_voice_join(
+    guild: discord.Guild,
+    owner: discord.Member,
+    voice_channel: discord.VoiceChannel | discord.StageChannel,
+) -> bool:
+    channel = _announcement_channel(guild)
+    if channel is None:
+        logger.warning("Could not announce a voice join because #general was not found.")
+        return False
+
+    owner_name = discord.utils.escape_markdown(owner.display_name)
+    message = (
+        f"🎙️ El bot entró a la llamada de **{owner_name}** "
+        f"en {voice_channel.mention}."
+    )
+    try:
+        await channel.send(
+            message,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+    except discord.Forbidden:
+        logger.warning("The bot cannot send the voice join announcement to #general.")
+        return False
+    except discord.HTTPException:
+        logger.warning("Discord rejected the voice join announcement in #general.")
+        return False
+
+
 def build_bot() -> commands.Bot:
     intents = discord.Intents.default()
     intents.message_content = True
+    intents.voice_states = True
     answer_service = AnswerService()
 
     class SarcasticBot(commands.Bot):
@@ -41,23 +118,61 @@ def build_bot() -> commands.Bot:
                     raise RuntimeError("DISCORD_GUILD_ID debe ser un número.") from error
                 self.tree.copy_global_to(guild=guild)
                 commands_synced = await self.tree.sync(guild=guild)
-                logger.info("Synchronized %s command(s) to the test server.", len(commands_synced))
+                logger.info(
+                    "Synchronized %s command(s) to the test server.",
+                    len(commands_synced),
+                )
             else:
                 commands_synced = await self.tree.sync()
-                logger.info("Synchronized %s global command(s).", len(commands_synced))
+                logger.info(
+                    "Synchronized %s global command(s).",
+                    len(commands_synced),
+                )
 
         async def close(self) -> None:
+            await voice_output.close()
             await answer_service.close()
             await super().close()
 
     bot = SarcasticBot(command_prefix="!", intents=intents)
+    voice_output = VoiceOutput(bot, answer_service)
+    guild_voice_locks: dict[int, asyncio.Lock] = {}
+
+    async def join_voice_channel(
+        guild: discord.Guild,
+        channel: discord.VoiceChannel | discord.StageChannel,
+    ) -> tuple[discord.VoiceClient, bool]:
+        lock = guild_voice_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
+            voice_client = guild.voice_client
+            if voice_client is not None and voice_client.is_connected():
+                if voice_client.channel is not None and voice_client.channel.id == channel.id:
+                    return voice_client, False
+                await voice_client.move_to(channel)
+                return voice_client, True
+
+            if voice_client is not None:
+                await voice_client.disconnect(force=True)
+            connected = await channel.connect(
+                timeout=30.0,
+                reconnect=True,
+                self_deaf=True,
+            )
+            return connected, True
+
+    async def speak_if_connected(guild_id: int | None, text: str) -> None:
+        if guild_id is not None:
+            await voice_output.enqueue(guild_id, text)
 
     @bot.event
     async def on_ready() -> None:
         if bot.user is not None:
             logger.info("Connected as %s (ID: %s).", bot.user.name, bot.user.id)
 
-    @bot.tree.command(name="preguntar", description="Hazle una pregunta a la supercomputadora.")
+    @bot.tree.command(
+        name="preguntar",
+        description="Hazle una pregunta a la supercomputadora.",
+    )
     @app_commands.describe(pregunta="Tu pregunta (máximo 1500 caracteres)")
     async def preguntar(interaction: discord.Interaction, pregunta: str) -> None:
         await interaction.response.defer(thinking=True)
@@ -74,14 +189,111 @@ def build_bot() -> commands.Bot:
             format_reply(answer),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        await speak_if_connected(interaction.guild_id, answer)
+
+    @bot.tree.command(
+        name="llamar",
+        description="Llama al bot al canal de voz en el que estás.",
+    )
+    async def llamar(interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede llamar al bot.",
+                ephemeral=True,
+            )
+            return
+        if member.voice is None or member.voice.channel is None:
+            await interaction.response.send_message(
+                "Entra primero a un canal de voz; todavía no aprendí teletransporte.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            _, entered = await join_voice_channel(guild, member.voice.channel)
+        except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
+            await interaction.followup.send(
+                "No pude entrar. Revisa que tenga permiso para conectarse y hablar en ese canal.",
+                ephemeral=True,
+            )
+            return
+
+        if entered:
+            announced = await _announce_voice_join(guild, member, member.voice.channel)
+            message = f"Me conecté a {member.voice.channel.mention}."
+            if not announced:
+                message += " No pude publicar el aviso en #general; revisa mis permisos."
+        else:
+            message = "Ya estoy en ese canal de voz."
+        await interaction.followup.send(message, ephemeral=True)
+
+    @bot.tree.command(
+        name="salir",
+        description="Desconecta al bot del canal de voz.",
+    )
+    async def salir(interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede desconectar al bot.",
+                ephemeral=True,
+            )
+            return
+        if guild.voice_client is None:
+            await interaction.response.send_message(
+                "No estoy conectado a ningún canal de voz.",
+                ephemeral=True,
+            )
+            return
+        await guild.voice_client.disconnect(force=True)
+        await interaction.response.send_message(
+            "Salí de la llamada. Qué silencio tan sospechoso.",
+            ephemeral=True,
+        )
+
+    @bot.event
+    async def on_voice_state_update(
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        if (
+            member.bot
+            or before.channel == after.channel
+            or after.channel is None
+            or not _has_owner_role(member)
+        ):
+            return
+
+        try:
+            _, entered = await join_voice_channel(member.guild, after.channel)
+            if entered:
+                await _announce_voice_join(member.guild, member, after.channel)
+        except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
+            logger.warning("Could not auto-join the voice channel for an Owners member.")
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
         if message.author.bot or bot.user is None or bot.user not in message.mentions:
             return
 
-        question = message.content
-        question = question.replace(f"<@{bot.user.id}>", "").replace(
+        question = message.content.replace(f"<@{bot.user.id}>", "").replace(
             f"<@!{bot.user.id}>", ""
         ).strip()
         if not question:
@@ -107,6 +319,8 @@ def build_bot() -> commands.Bot:
             mention_author=False,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        if message.guild is not None:
+            await speak_if_connected(message.guild.id, answer)
 
     return bot
 

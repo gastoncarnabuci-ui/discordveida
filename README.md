@@ -6,10 +6,13 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 
 - Responde a `/preguntar`.
 - También responde cuando alguien lo menciona en un mensaje.
+- Lee sus respuestas en voz alta si está conectado a una llamada.
+- Entra automáticamente cuando alguien con el rol `Owners:purple_heart:` se conecta; `/llamar` permite llamarlo manualmente y `/salir` lo desconecta.
+- Publica en `#general` quién hizo que el bot entrara y a qué canal de voz se unió.
 - Mantiene un contexto breve separado por usuario y canal. El historial solo vive mientras el proceso está encendido.
 - Prioriza respuestas correctas y admite cuando no sabe. No tiene navegación web ni puede garantizar que cada respuesta sea correcta.
 - Evita pings involuntarios en las respuestas y limita la frecuencia de preguntas por usuario.
-- Envía la pregunta y su contexto breve a Google Gemini (`gemini-4-hydrogen`) para generar la respuesta.
+- Usa Google Gemini (`gemini-4-hydrogen`) para responder y `gemini-3.8-flash-tts` para generar voz.
 
 ## Configuración en Replit
 
@@ -21,6 +24,9 @@ Los siguientes valores deben guardarse en **Secrets**, nunca en el código ni en
 Opcional:
 
 - `DISCORD_GUILD_ID`: ID numérico de un servidor de pruebas. Si se configura, `/preguntar` se sincroniza allí para probarlo más rápido. Sin este valor, se sincroniza como comando global y Discord puede tardar en mostrarlo.
+- `VOICE_AUTOJOIN_ROLE_NAME`: nombre del rol autorizado para activar la entrada automática; por defecto `Owners:purple_heart:`.
+- `VOICE_AUTOJOIN_ROLE_ID`: opcional, ID del rol si prefieres una referencia estable al nombre.
+- `VOICE_ANNOUNCEMENT_CHANNEL_ID`: opcional, ID del canal de avisos. Si no se configura, el bot busca `#general`.
 
 ## Crear e invitar el bot
 
@@ -28,8 +34,10 @@ Opcional:
 2. Copia el token del bot directamente a Replit Secrets como `DISCORD_BOT_TOKEN`. No lo publiques ni lo pegues en un canal.
 3. En **Bot → Privileged Gateway Intents**, habilita **Message Content Intent** para que el bot pueda leer las preguntas de los mensajes que lo mencionan.
 4. En **OAuth2 → URL Generator**, selecciona los ámbitos `bot` y `applications.commands`.
-5. Dale solo los permisos necesarios: ver canales, enviar mensajes, leer el historial y usar comandos de aplicación. Abre el enlace generado e invita el bot a tu servidor.
+5. Dale solo los permisos necesarios: ver canales, enviar mensajes, leer el historial, usar comandos de aplicación y conectarse/hablar en canales de voz. Abre el enlace generado e invita el bot a tu servidor.
 6. Añade `GEMINI_API_KEY` en Replit Secrets.
+
+El rol y el canal de voz deben existir en el servidor. El bot también necesita permiso para enviar mensajes en `#general`; las respuestas habladas usan la cuota de Gemini del proyecto asociado a `GEMINI_API_KEY`.
 
 ## Ejecutar
 

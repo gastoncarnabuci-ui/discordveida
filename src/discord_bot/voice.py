@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+
+import discord
+from discord.ext import commands
+
+from .ai import AnswerService
+
+logger = logging.getLogger(__name__)
+MAX_QUEUED_ANNOUNCEMENTS = 5
+
+
+class VoiceOutput:
+    """Queues spoken bot replies for guilds where the bot is in a voice channel."""
+
+    def __init__(self, bot: commands.Bot, answer_service: AnswerService) -> None:
+        self._bot = bot
+        self._answer_service = answer_service
+        self._queues: dict[int, asyncio.Queue[str]] = {}
+        self._workers: dict[int, asyncio.Task[None]] = {}
+        self._closing = False
+
+    async def enqueue(self, guild_id: int, text: str) -> None:
+        if self._closing:
+            return
+        guild = self._bot.get_guild(guild_id)
+        if guild is None or guild.voice_client is None or not guild.voice_client.is_connected():
+            return
+
+        queue = self._queues.setdefault(guild_id, asyncio.Queue())
+        if queue.qsize() >= MAX_QUEUED_ANNOUNCEMENTS:
+            logger.warning("Voice speech queue is full for a guild.")
+            return
+
+        queue.put_nowait(text)
+        worker = self._workers.get(guild_id)
+        if worker is None or worker.done():
+            self._workers[guild_id] = asyncio.create_task(
+                self._play_queue(guild_id, queue)
+            )
+
+    async def _play_queue(self, guild_id: int, queue: asyncio.Queue[str]) -> None:
+        current_task = asyncio.current_task()
+        try:
+            while not queue.empty():
+                text = await queue.get()
+                try:
+                    guild = self._bot.get_guild(guild_id)
+                    voice_client = guild.voice_client if guild is not None else None
+                    if voice_client is None or not voice_client.is_connected():
+                        continue
+
+                    audio = await self._answer_service.synthesize_speech(text)
+                    if not audio or not voice_client.is_connected():
+                        continue
+
+                    source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)
+                    playback_done = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+
+                    def after_playback(error: Exception | None) -> None:
+                        if error is not None:
+                            logger.warning(
+                                "Discord voice playback failed (%s).",
+                                type(error).__name__,
+                            )
+                        loop.call_soon_threadsafe(playback_done.set)
+
+                    voice_client.play(source, after=after_playback)
+                    try:
+                        await asyncio.wait_for(playback_done.wait(), timeout=150.0)
+                    except TimeoutError:
+                        voice_client.stop()
+                        logger.warning("Discord voice playback timed out.")
+                except Exception as error:
+                    logger.warning(
+                        "Could not speak a response in Discord (%s).",
+                        type(error).__name__,
+                    )
+                finally:
+                    queue.task_done()
+        finally:
+            if self._workers.get(guild_id) is current_task:
+                self._workers.pop(guild_id, None)
+            if not self._closing and not queue.empty():
+                self._workers[guild_id] = asyncio.create_task(
+                    self._play_queue(guild_id, queue)
+                )
+
+    async def close(self) -> None:
+        self._closing = True
+        workers = list(self._workers.values())
+        for worker in workers:
+            worker.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._workers.clear()
+        self._queues.clear()
