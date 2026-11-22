@@ -578,6 +578,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "davey" },
+    { name = "discord-ext-voice-recv-dave" },
     { name = "discord-py", extra = ["voice"] },
     { name = "google-genai" },
 ]
@@ -585,8 +586,17 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "davey", specifier = ">=0.2.0" },
+    { name = "discord-ext-voice-recv-dave", git = "https://github.com/Boschaynamo/discord-ext-voice-recv-dave.git?rev=f19aff9e5832d79dd93c192edef9e251f549ebe4" },
     { name = "discord-py", extras = ["voice"], specifier = ">=2.7.1" },
     { name = "google-genai", specifier = ">=3.3.0" },
+]
+
+[[package]]
+name = "discord-ext-voice-recv-dave"
+version = "0.5.3a1"
+source = { git = "https://github.com/Boschaynamo/discord-ext-voice-recv-dave.git?rev=f19aff9e5832d79dd93c192edef9e251f549ebe4#f19aff9e5832d79dd93c192edef9e251f549ebe4" }
+dependencies = [
+    { name = "discord-py", extra = ["voice"] },
 ]
 
 [[package]]

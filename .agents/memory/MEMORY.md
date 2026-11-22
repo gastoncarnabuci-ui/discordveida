@@ -1,0 +1,1 @@
+- [Discord voice reception](discord-voice-receive.md) — incoming voice must be decrypted with DAVE before Opus decoding; verify the receive path live after dependency changes.

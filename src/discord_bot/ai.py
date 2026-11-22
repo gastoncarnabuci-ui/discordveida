@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import json
 import logging
 import os
 import time
@@ -15,11 +15,20 @@ logger = logging.getLogger(__name__)
 
 MODEL = "gemini-4-hydrogen"
 TTS_MODEL = "gemini-3.8-flash-tts"
-TTS_VOICE = "Algenib"
+TTS_VOICE = "Leda"
 MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY_MESSAGES = 10
 COOLDOWN_SECONDS = 6
 MAX_QUESTION_LENGTH = 1500
+
+VOICE_ANSWER_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "transcript": {"type": "STRING"},
+        "answer": {"type": "STRING"},
+    },
+    "required": ["transcript", "answer"],
+}
 
 SYSTEM_PROMPT = """Eres una supercomputadora original de ciencia ficción: seca, teatral y sarcástica, con un leve aire de villana tecnológica convencida de su superioridad. No imites ni afirmes ser ningún personaje existente.
 
@@ -53,6 +62,17 @@ class AnswerService:
         self._histories: dict[tuple[int, int], Deque[dict[str, str]]] = {}
         self._last_request: dict[int, float] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
+        self._reply_counts: dict[int, int] = {}
+
+    def _system_instruction(self, reply_number: int) -> str:
+        if reply_number % 3 == 0:
+            return (
+                SYSTEM_PROMPT
+                + "\nEn esta respuesta puedes añadir un insulto cómico muy suave "
+                "sobre la situación o la decisión, no sobre rasgos personales. "
+                "Omítelo por completo si el tema es delicado o requiere seriedad."
+            )
+        return SYSTEM_PROMPT
 
     def _get_client(self) -> genai.Client:
         if self._client is None:
@@ -79,6 +99,7 @@ class AnswerService:
             if elapsed < COOLDOWN_SECONDS:
                 raise UserCooldown
             self._last_request[user_id] = now
+            reply_number = self._reply_counts.get(user_id, 0) + 1
 
             history_key = (channel_id, user_id)
             history = self._histories.setdefault(
@@ -103,7 +124,7 @@ class AnswerService:
                     model=MODEL,
                     contents=contents,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
+                        system_instruction=self._system_instruction(reply_number),
                         max_output_tokens=MAX_OUTPUT_TOKENS,
                     ),
                 )
@@ -128,6 +149,99 @@ class AnswerService:
             answer = answer.strip()
             history.append({"role": "user", "content": question})
             history.append({"role": "assistant", "content": answer})
+            self._reply_counts[user_id] = reply_number
+            return answer
+
+    async def answer_audio(
+        self,
+        user_id: int,
+        channel_id: int,
+        audio_wav: bytes,
+    ) -> str:
+        """Understand one short voice utterance and answer it in one Gemini call."""
+        if not audio_wav:
+            return ""
+
+        lock = self._user_locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            elapsed = now - self._last_request.get(user_id, 0)
+            if elapsed < COOLDOWN_SECONDS:
+                raise UserCooldown
+            self._last_request[user_id] = now
+            reply_number = self._reply_counts.get(user_id, 0) + 1
+
+            history_key = (channel_id, user_id)
+            history = self._histories.setdefault(
+                history_key, deque(maxlen=MAX_HISTORY_MESSAGES)
+            )
+            contents = [
+                types.Content(
+                    role="model" if message["role"] == "assistant" else "user",
+                    parts=[types.Part.from_text(text=message["content"])],
+                )
+                for message in history
+            ]
+            contents.append(
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text=(
+                                "Escucha el audio en español. Devuelve su transcripción "
+                                "breve y responde a lo que dijo. No inventes palabras si "
+                                "no se entiende. Responde en el mismo idioma."
+                            )
+                        ),
+                        types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"),
+                    ],
+                )
+            )
+
+            try:
+                response = await self._get_client().aio.models.generate_content(
+                    model=MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=self._system_instruction(reply_number),
+                        max_output_tokens=MAX_OUTPUT_TOKENS,
+                        response_mime_type="application/json",
+                        response_schema=VOICE_ANSWER_SCHEMA,
+                    ),
+                )
+            except errors.APIError as error:
+                status_code = getattr(error, "code", None) or getattr(error, "status", None)
+                logger.warning(
+                    "Gemini voice request failed (status=%s).",
+                    status_code or "unknown",
+                )
+                return gemini_error_reply(status_code)
+            except TimeoutError:
+                logger.warning("Gemini voice request timed out.")
+                return "Gemini tardó demasiado en entender el audio. Inténtalo otra vez."
+            except RuntimeError:
+                logger.error("The Gemini API key is not configured.")
+                return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
+            except Exception as error:
+                logger.warning("Gemini voice request failed (%s).", type(error).__name__)
+                return "No pude entender el audio. Inténtalo otra vez en un momento."
+
+            try:
+                parsed = json.loads(response.text or "{}")
+            except (json.JSONDecodeError, TypeError):
+                logger.warning("Gemini returned an invalid voice response.")
+                return "No pude entender el audio. Prueba con una frase más corta."
+
+            transcript = str(parsed.get("transcript", "")).strip()
+            answer = str(parsed.get("answer", "")).strip()
+            if not transcript:
+                return ""
+            if not answer:
+                return "No entendí bien la pregunta. ¿Puedes repetirla?"
+
+            history.append({"role": "user", "content": f"[Voz] {transcript}"})
+            history.append({"role": "assistant", "content": answer})
+            self._reply_counts[user_id] = reply_number
             return answer
 
     async def synthesize_speech(self, text: str) -> bytes:
@@ -136,37 +250,47 @@ class AnswerService:
         if not text:
             return b""
 
-        interaction = await self._get_client().aio.interactions.create(
+        response = await self._get_client().aio.models.generate_content(
             model=TTS_MODEL,
-            input=[
+            contents=[
                 {
-                    "type": "user_input",
-                    "content": [
+                    "role": "user",
+                    "parts": [
                         {
-                            "type": "text",
                             "text": text[:1800],
-                            "annotations": [
-                                {
-                                    "type": "speech_metadata",
-                                    "style": (
-                                        "Clear Spanish, low-pitched and theatrical, "
-                                        "dryly sarcastic but friendly. Read the text verbatim."
-                                    ),
-                                }
-                            ],
+                            "speech_metadata": {
+                                "style": (
+                                    "Bright, youthful, energetic synthetic voice with "
+                                    "clear Spanish articulation and playful anime-like "
+                                    "expressiveness. Read verbatim; do not imitate any "
+                                    "named character or real person."
+                                )
+                            },
                         }
                     ],
                 }
             ],
-            response_format={"type": "audio"},
-            generation_config={"speech_config": [{"voice": TTS_VOICE}]},
-            timeout=60.0,
+            config={
+                "response_modalities": ["AUDIO"],
+                "speech_config": {"voice_config": {"voice": TTS_VOICE}},
+            },
         )
-        output_audio = getattr(interaction, "output_audio", None)
-        encoded_audio = getattr(output_audio, "data", None)
-        if not encoded_audio:
+        candidates = getattr(response, "candidates", None) or []
+        content = getattr(candidates[0], "content", None) if candidates else None
+        parts = getattr(content, "parts", None) or []
+        audio_data = next(
+            (
+                getattr(getattr(part, "inline_data", None), "data", None)
+                for part in parts
+                if getattr(getattr(part, "inline_data", None), "data", None)
+            ),
+            None,
+        )
+        if not audio_data:
             raise RuntimeError("Gemini returned no audio data.")
-        return base64.b64decode(encoded_audio)
+        if isinstance(audio_data, str):
+            raise RuntimeError("Gemini returned audio in an unsupported encoding.")
+        return bytes(audio_data)
 
     async def close(self) -> None:
         if self._client is not None:

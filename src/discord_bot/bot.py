@@ -5,13 +5,16 @@ import copy
 import logging
 import os
 import re
+import time
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, voice_recv
+from discord.http import Route
 
 from .ai import AnswerService, UserCooldown
 from .voice import VoiceOutput
+from .voice_input import VoiceConversationSink
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -21,6 +24,12 @@ logger = logging.getLogger("discord_answers_bot")
 
 MAX_REPLY_LENGTH = 1900
 DEFAULT_AUTOJOIN_ROLE_NAME = "Owners:purple_heart:"
+AUTO_REPLY_COOLDOWN_SECONDS = 45
+APP_DESCRIPTION = (
+    "Bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
+    "/salir: desconecta; /escuchar: responde al micrófono; /callar: pausa la escucha; "
+    "/ayuda: muestra comandos. Conversa en #general con límites."
+)
 
 
 def format_reply(text: str) -> str:
@@ -120,6 +129,8 @@ def build_bot() -> commands.Bot:
     answer_service = AnswerService()
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
+    voice_sinks: dict[int, VoiceConversationSink] = {}
+    last_auto_reply_by_channel: dict[int, float] = {}
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
@@ -129,6 +140,17 @@ def build_bot() -> commands.Bot:
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
             logger.info("Removed global command copies; commands are server-only.")
+            try:
+                await self.http.request(
+                    Route("PATCH", "/applications/@me"),
+                    json={"description": APP_DESCRIPTION},
+                )
+                logger.info("Updated the application description with the command list.")
+            except discord.HTTPException as error:
+                logger.warning(
+                    "Could not update the application description (HTTP %s).",
+                    error.status,
+                )
 
         async def close(self) -> None:
             await voice_output.close()
@@ -158,31 +180,79 @@ def build_bot() -> commands.Bot:
             len(commands_synced),
         )
 
+    async def announce_listening(
+        guild: discord.Guild,
+        owner: discord.Member,
+        active: bool,
+        voice_channel: discord.VoiceChannel | discord.StageChannel | None,
+        fallback_channel: object | None = None,
+    ) -> None:
+        channel = _announcement_channel(guild)
+        if channel is None and callable(getattr(fallback_channel, "send", None)):
+            channel = fallback_channel  # type: ignore[assignment]
+        if channel is None:
+            return
+        owner_name = discord.utils.escape_markdown(owner.display_name)
+        if active:
+            location = f" en {voice_channel.mention}" if voice_channel else ""
+            text = (
+                f"🎙️ **{owner_name}** activó `/escuchar`{location}. "
+                "El audio se procesa con Gemini y no se guarda en el bot. "
+                "Usa `/callar` para detener la escucha."
+            )
+        else:
+            text = f"🔇 **{owner_name}** detuvo la escucha del bot."
+        try:
+            await channel.send(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.warning("Could not announce the voice listening state in #general.")
+
     async def join_voice_channel(
         guild: discord.Guild,
         channel: discord.VoiceChannel | discord.StageChannel,
-    ) -> tuple[discord.VoiceClient, bool]:
+    ) -> tuple[voice_recv.VoiceRecvClient, bool]:
         lock = guild_voice_locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
             voice_client = guild.voice_client
-            if voice_client is not None and voice_client.is_connected():
+            if (
+                isinstance(voice_client, voice_recv.VoiceRecvClient)
+                and voice_client.is_connected()
+            ):
                 if voice_client.channel is not None and voice_client.channel.id == channel.id:
                     return voice_client, False
                 await voice_client.move_to(channel)
                 return voice_client, True
 
             if voice_client is not None:
+                voice_sinks.pop(guild.id, None)
                 await voice_client.disconnect(force=True)
             connected = await channel.connect(
                 timeout=30.0,
                 reconnect=True,
                 self_deaf=False,
+                cls=voice_recv.VoiceRecvClient,
             )
             return connected, True
 
     async def speak_if_connected(guild_id: int | None, text: str) -> None:
         if guild_id is not None:
             await voice_output.enqueue(guild_id, text)
+
+    async def handle_voice_utterance(guild_id: int, user_id: int, audio_wav: bytes) -> None:
+        try:
+            answer = await answer_service.answer_audio(
+                user_id=user_id,
+                channel_id=guild_id,
+                audio_wav=audio_wav,
+            )
+        except UserCooldown:
+            logger.info("Ignored a voice question during the per-user cooldown.")
+            return
+        if answer:
+            await speak_if_connected(guild_id, answer)
 
     @bot.event
     async def on_ready() -> None:
@@ -287,10 +357,151 @@ def build_bot() -> commands.Bot:
                 ephemeral=True,
             )
             return
+        if (
+            isinstance(guild.voice_client, voice_recv.VoiceRecvClient)
+            and guild.voice_client.is_listening()
+        ):
+            guild.voice_client.stop_listening()
+        voice_sinks.pop(guild.id, None)
         await guild.voice_client.disconnect(force=True)
         await interaction.response.send_message(
             "Salí de la llamada. Qué silencio tan sospechoso.",
             ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="escuchar",
+        description="Activa respuestas habladas a lo que se dice en la llamada.",
+    )
+    async def escuchar(interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede activar la escucha.",
+                ephemeral=True,
+            )
+            return
+        if member.voice is None or member.voice.channel is None:
+            await interaction.response.send_message(
+                "Entra primero a un canal de voz para activar la conversación.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            voice_client, entered = await join_voice_channel(
+                guild,
+                member.voice.channel,
+            )
+            if entered:
+                await _announce_voice_join(guild, member, member.voice.channel)
+            if voice_client.is_listening():
+                await interaction.followup.send(
+                    "Ya estoy escuchando. Naturalmente, la parte asombrosa era obvia.",
+                    ephemeral=True,
+                )
+                return
+
+            sink = VoiceConversationSink(
+                bot,
+                guild.id,
+                lambda user_id, audio: handle_voice_utterance(
+                    guild.id,
+                    user_id,
+                    audio,
+                ),
+            )
+            voice_client.listen(sink)
+            voice_sinks[guild.id] = sink
+        except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
+            await interaction.followup.send(
+                "No pude activar la escucha. Revisa permisos de voz del bot.",
+                ephemeral=True,
+            )
+            return
+
+        await announce_listening(
+            guild,
+            member,
+            True,
+            member.voice.channel,
+            interaction.channel,
+        )
+        await interaction.followup.send(
+            "Escucha activada. Habla con naturalidad; responderé en voz. "
+            "Usa `/callar` para detenerla.",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="callar",
+        description="Detiene el procesamiento de audio de la llamada.",
+    )
+    async def callar(interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede detener la escucha.",
+                ephemeral=True,
+            )
+            return
+
+        voice_client = guild.voice_client
+        was_listening = (
+            isinstance(voice_client, voice_recv.VoiceRecvClient)
+            and voice_client.is_listening()
+        )
+        if was_listening:
+            voice_client.stop_listening()
+        voice_sinks.pop(guild.id, None)
+        if was_listening:
+            await announce_listening(
+                guild,
+                member,
+                False,
+                None,
+                interaction.channel,
+            )
+        await interaction.response.send_message(
+            "Escucha detenida. No procesaré más audio de la llamada.",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="ayuda",
+        description="Muestra los comandos y sus funciones.",
+    )
+    async def ayuda(interaction: discord.Interaction) -> None:
+        commands_text = (
+            "**Comandos**\n"
+            "`/preguntar`: pregunta a Gemini en texto; si estoy en voz, también hablaré.\n"
+            "`/llamar`: entra al canal de voz donde estás (Owners).\n"
+            "`/salir`: desconecta al bot de voz (Owners).\n"
+            "`/escuchar`: activa respuestas a lo que se dice por micrófono (Owners).\n"
+            "`/callar`: detiene el procesamiento de audio (Owners).\n"
+            "`/ayuda`: muestra esta lista.\n\n"
+            "En `#general` puedo participar ocasionalmente, con límite para no saturar. "
+            "El audio solo se procesa mientras `/escuchar` está activo y no se guarda localmente."
+        )
+        await interaction.response.send_message(
+            commands_text,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @bot.event
@@ -316,12 +527,41 @@ def build_bot() -> commands.Bot:
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
-        if message.author.bot or bot.user is None or bot.user not in message.mentions:
+        if message.author.bot or bot.user is None:
             return
 
-        question = message.content.replace(f"<@{bot.user.id}>", "").replace(
-            f"<@!{bot.user.id}>", ""
-        ).strip()
+        is_mentioned = bot.user in message.mentions
+        replied_to_bot = (
+            message.reference is not None
+            and isinstance(message.reference.resolved, discord.Message)
+            and message.reference.resolved.author.id == bot.user.id
+        )
+        general_channel = (
+            _announcement_channel(message.guild)
+            if message.guild is not None
+            else None
+        )
+        auto_conversation = (
+            general_channel is not None
+            and message.channel.id == general_channel.id
+            and not is_mentioned
+            and not replied_to_bot
+        )
+        if not is_mentioned and not replied_to_bot and not auto_conversation:
+            return
+        if auto_conversation:
+            now = time.monotonic()
+            last_reply = last_auto_reply_by_channel.get(message.channel.id, 0.0)
+            if now - last_reply < AUTO_REPLY_COOLDOWN_SECONDS:
+                return
+            last_auto_reply_by_channel[message.channel.id] = now
+
+        question = message.content
+        if is_mentioned:
+            question = question.replace(f"<@{bot.user.id}>", "").replace(
+                f"<@!{bot.user.id}>", ""
+            )
+        question = question.strip()
         if not question:
             await message.reply(
                 "Me invocaste sin una pregunta. Qué despliegue de eficiencia humana.",

@@ -34,9 +34,12 @@ _Populate as you build — non-obvious choices a reader couldn't infer from the 
 ## Product
 
 - `/preguntar` lets a server member ask the bot a question.
-- Mentioning the bot in a message also triggers a reply.
+- Mentioning or replying to the bot triggers a text reply; it also participates in `#general` with a 45-second channel cooldown.
 - `/llamar` and `/salir` control voice connection; role `Owners:purple_heart:` auto-joins when its member enters voice.
-- Spoken replies use Gemini TTS and announce the triggering member in `#general`.
+- `/escuchar` and `/callar` toggle voice conversation, limited to the Owners role. Audio is processed in memory and sent to Gemini; the bot writes no local recordings.
+- Spoken replies use Gemini TTS and announce voice joins/listening state in `#general`.
+- `/ayuda` lists the bot commands. The application description is updated with the command list at startup.
+- Every third reply may contain a mild, situational joke; sensitive topics remain serious and insults never target protected or vulnerable traits.
 - Answers prioritize accuracy and clearly state uncertainty; the bot does not have live web access.
 - The bot uses a playful, sarcastic voice without slurs, identity-based insults, or imitating a named character.
 
@@ -48,7 +51,7 @@ _Populate as you build — non-obvious choices a reader couldn't infer from the 
 
 - Enable the Message Content Intent in Discord's Developer Portal for mention-based replies.
 - Gemini requests use the quota and billing associated with `GEMINI_API_KEY`.
-- Voice features require Discord Connect/Speak permissions, ffmpeg, and a writable `#general` channel.
+- Voice features require DAVE-compatible receive support, Discord Connect/Speak permissions, ffmpeg, and a writable `#general` channel.
 - Conversation context is temporary and isolated by user and channel; it resets when the bot restarts.
 
 ## Pointers
