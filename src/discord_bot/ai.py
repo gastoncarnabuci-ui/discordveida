@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import deque
-from typing import Deque
+from typing import Any, Deque
 
 from google import genai
 from google.genai import errors, types
@@ -85,6 +85,30 @@ class AnswerService:
             )
         return self._client
 
+    async def _generate_content_with_retry(self, **kwargs: Any) -> Any:
+        transient_statuses = {
+            "500",
+            "502",
+            "503",
+            "504",
+            "INTERNAL",
+            "UNAVAILABLE",
+        }
+        for attempt in range(3):
+            try:
+                return await self._get_client().aio.models.generate_content(**kwargs)
+            except errors.APIError as error:
+                status_code = getattr(error, "code", None) or getattr(error, "status", None)
+                if attempt >= 2 or str(status_code).upper() not in transient_statuses:
+                    raise
+                logger.warning(
+                    "Gemini temporarily unavailable (status=%s); retry %s/2.",
+                    status_code or "unknown",
+                    attempt + 1,
+                )
+                await asyncio.sleep(0.75 * (attempt + 1))
+        raise RuntimeError("Gemini request retries were exhausted.")
+
     async def answer(self, user_id: int, channel_id: int, question: str) -> str:
         question = question.strip()
         if not question:
@@ -120,7 +144,7 @@ class AnswerService:
             )
 
             try:
-                response = await self._get_client().aio.models.generate_content(
+                response = await self._generate_content_with_retry(
                     model=MODEL,
                     contents=contents,
                     config=types.GenerateContentConfig(
@@ -199,7 +223,7 @@ class AnswerService:
             )
 
             try:
-                response = await self._get_client().aio.models.generate_content(
+                response = await self._generate_content_with_retry(
                     model=MODEL,
                     contents=contents,
                     config=types.GenerateContentConfig(
@@ -250,7 +274,7 @@ class AnswerService:
         if not text:
             return b""
 
-        response = await self._get_client().aio.models.generate_content(
+        response = await self._generate_content_with_retry(
             model=TTS_MODEL,
             contents=[
                 {

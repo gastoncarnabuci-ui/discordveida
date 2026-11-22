@@ -10,6 +10,7 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 - Lee sus respuestas en voz alta si está conectado a una llamada.
 - Entra automáticamente cuando alguien con el rol `Owners:purple_heart:` se conecta; `/llamar` permite llamarlo manualmente y `/salir` lo desconecta.
 - `/escuchar` activa respuestas a lo que se dice en la llamada; `/callar` detiene la escucha. Solo Owners puede activar o parar esa función.
+- `/probarvoz` envía una frase corta para comprobar que el bot pueda hablar en el canal.
 - Publica en `#general` quién hizo que el bot entrara y a qué canal de voz se unió.
 - `/ayuda` muestra los comandos y sus funciones.
 - Mantiene un contexto breve separado por usuario y canal. El historial solo vive mientras el proceso está encendido.

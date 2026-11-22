@@ -28,7 +28,7 @@ AUTO_REPLY_COOLDOWN_SECONDS = 45
 APP_DESCRIPTION = (
     "Bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
     "/salir: desconecta; /escuchar: responde al micrófono; /callar: pausa la escucha; "
-    "/ayuda: muestra comandos. Conversa en #general con límites."
+    "/probarvoz: prueba el audio; /ayuda: muestra comandos. Conversa en #general con límites."
 )
 
 
@@ -250,9 +250,10 @@ def build_bot() -> commands.Bot:
             )
             return connected, True
 
-    async def speak_if_connected(guild_id: int | None, text: str) -> None:
+    async def speak_if_connected(guild_id: int | None, text: str) -> bool:
         if guild_id is not None:
-            await voice_output.enqueue(guild_id, text)
+            return await voice_output.enqueue(guild_id, text)
+        return False
 
     async def handle_voice_utterance(guild_id: int, user_id: int, audio_wav: bytes) -> None:
         try:
@@ -496,6 +497,86 @@ def build_bot() -> commands.Bot:
         )
 
     @bot.tree.command(
+        name="probarvoz",
+        description="Envía una frase corta para probar la salida de audio.",
+    )
+    async def probarvoz(interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede probar la voz del bot.",
+                ephemeral=True,
+            )
+            return
+        if guild.voice_client is None and (
+            member.voice is None or member.voice.channel is None
+        ):
+            await interaction.response.send_message(
+                "Entra a voz o usa `/llamar` antes de probar el audio.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if guild.voice_client is None or not guild.voice_client.is_connected():
+                assert member.voice is not None and member.voice.channel is not None
+                await join_voice_channel(guild, member.voice.channel)
+            voice_client = guild.voice_client
+            if voice_client is None or not voice_client.is_connected():
+                await interaction.followup.send(
+                    "No estoy conectado a una llamada.",
+                    ephemeral=True,
+                )
+                return
+
+            bot_member = guild.me
+            if bot_member is not None and voice_client.channel is not None:
+                if not voice_client.channel.permissions_for(bot_member).speak:
+                    await interaction.followup.send(
+                        "No tengo permiso para Hablar en este canal de voz.",
+                        ephemeral=True,
+                    )
+                    return
+                voice_state = bot_member.voice
+                if voice_state is not None and (
+                    voice_state.mute
+                    or voice_state.self_mute
+                    or voice_state.suppress
+                ):
+                    await interaction.followup.send(
+                        "Discord me tiene silenciado o suprimido; quítame el mute para probar.",
+                        ephemeral=True,
+                    )
+                    return
+        except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
+            await interaction.followup.send(
+                "No pude entrar a voz para hacer la prueba. Revisa mis permisos.",
+                ephemeral=True,
+            )
+            return
+
+        queued = await speak_if_connected(
+            guild.id,
+            "Prueba de audio. Si puedes escucharme, la salida de voz funciona.",
+        )
+        await interaction.followup.send(
+            (
+                "Envié una frase de prueba al canal de voz."
+                if queued
+                else "No pude poner la prueba en la cola de audio; revisa que siga conectado."
+            ),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
         name="ayuda",
         description="Muestra los comandos y sus funciones.",
     )
@@ -507,6 +588,7 @@ def build_bot() -> commands.Bot:
             "`/salir`: desconecta al bot de voz (Owners).\n"
             "`/escuchar`: activa respuestas a lo que se dice por micrófono (Owners).\n"
             "`/callar`: detiene el procesamiento de audio (Owners).\n"
+            "`/probarvoz`: envía una frase corta para revisar si se escucha el bot (Owners).\n"
             "`/ayuda`: muestra esta lista.\n\n"
             "En `#general` puedo participar ocasionalmente, con límite para no saturar. "
             "El audio solo se procesa mientras `/escuchar` está activo y no se guarda localmente."

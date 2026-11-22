@@ -23,17 +23,17 @@ class VoiceOutput:
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._closing = False
 
-    async def enqueue(self, guild_id: int, text: str) -> None:
+    async def enqueue(self, guild_id: int, text: str) -> bool:
         if self._closing:
-            return
+            return False
         guild = self._bot.get_guild(guild_id)
         if guild is None or guild.voice_client is None or not guild.voice_client.is_connected():
-            return
+            return False
 
         queue = self._queues.setdefault(guild_id, asyncio.Queue())
         if queue.qsize() >= MAX_QUEUED_ANNOUNCEMENTS:
             logger.warning("Voice speech queue is full for a guild.")
-            return
+            return False
 
         queue.put_nowait(text)
         worker = self._workers.get(guild_id)
@@ -41,6 +41,7 @@ class VoiceOutput:
             self._workers[guild_id] = asyncio.create_task(
                 self._play_queue(guild_id, queue)
             )
+        return True
 
     async def _play_queue(self, guild_id: int, queue: asyncio.Queue[str]) -> None:
         current_task = asyncio.current_task()
@@ -52,10 +53,32 @@ class VoiceOutput:
                     voice_client = guild.voice_client if guild is not None else None
                     if voice_client is None or not voice_client.is_connected():
                         continue
+                    if guild is None:
+                        continue
+                    bot_member = guild.me
+                    voice_channel = voice_client.channel
+                    if bot_member is not None and voice_channel is not None:
+                        permissions = voice_channel.permissions_for(bot_member)
+                        if not permissions.speak:
+                            logger.warning(
+                                "Voice playback skipped: the bot lacks Speak permission."
+                            )
+                            continue
+                        voice_state = bot_member.voice
+                        if voice_state is not None and (
+                            voice_state.mute
+                            or voice_state.self_mute
+                            or voice_state.suppress
+                        ):
+                            logger.warning(
+                                "Voice playback skipped: the bot is muted or suppressed."
+                            )
+                            continue
 
                     audio = await self._answer_service.synthesize_speech(text)
                     if not audio or not voice_client.is_connected():
                         continue
+                    logger.info("Generated voice audio (%s bytes).", len(audio))
 
                     source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)
                     playback_done = asyncio.Event()
@@ -67,9 +90,12 @@ class VoiceOutput:
                                 "Discord voice playback failed (%s).",
                                 type(error).__name__,
                             )
+                        else:
+                            logger.info("Discord voice playback finished.")
                         loop.call_soon_threadsafe(playback_done.set)
 
                     voice_client.play(source, after=after_playback)
+                    logger.info("Started Discord voice playback.")
                     try:
                         await asyncio.wait_for(playback_done.wait(), timeout=150.0)
                     except TimeoutError:

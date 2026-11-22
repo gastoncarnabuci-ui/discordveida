@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 import discord
+from google.genai import errors
 
 from discord_bot.ai import AnswerService, MODEL, TTS_MODEL, TTS_VOICE
 from discord_bot.bot import APP_DESCRIPTION, build_bot
@@ -72,6 +73,27 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         )
         await service.close()
 
+    async def test_voice_question_retries_temporary_gemini_outages(self) -> None:
+        service = AnswerService()
+        fake = FakeClient()
+        service._client = fake  # type: ignore[assignment]
+        original_generate = fake.aio.models.generate_content
+        attempts = 0
+
+        async def fail_twice_then_succeed(**kwargs: object) -> SimpleNamespace:
+            nonlocal attempts
+            if kwargs["model"] == MODEL and attempts < 2:
+                attempts += 1
+                raise errors.ServerError(503, {})
+            return await original_generate(**kwargs)
+
+        fake.aio.models.generate_content = fail_twice_then_succeed
+        answer = await service.answer_audio(12, 22, b"input-wav")
+
+        self.assertEqual(answer, "No tengo acceso al reloj.")
+        self.assertEqual(attempts, 2)
+        await service.close()
+
     async def test_sink_flushes_audio_in_memory_after_silence(self) -> None:
         received: list[tuple[int, bytes]] = []
         member = SimpleNamespace(id=55, bot=False)
@@ -102,7 +124,15 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         commands = bot.tree.get_commands()
         self.assertEqual(
             {command.name for command in commands},
-            {"preguntar", "llamar", "salir", "escuchar", "callar", "ayuda"},
+            {
+                "preguntar",
+                "llamar",
+                "salir",
+                "escuchar",
+                "callar",
+                "probarvoz",
+                "ayuda",
+            },
         )
         self.assertLessEqual(len(APP_DESCRIPTION), 400)
 
@@ -112,8 +142,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         for command in templates:
             bot.tree.add_command(copy.copy(command), guild=guild)
         synced = bot.tree.get_commands(guild=guild)
-        self.assertEqual(len(synced), 6)
-        self.assertEqual(len({command.name for command in synced}), 6)
+        self.assertEqual(len(synced), 7)
+        self.assertEqual(len({command.name for command in synced}), 7)
 
     def test_pcm_is_wrapped_in_wav_without_disk_storage(self) -> None:
         wav = pcm_to_wav(b"\x00" * 8)

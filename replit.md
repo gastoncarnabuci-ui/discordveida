@@ -37,6 +37,7 @@ _Populate as you build — non-obvious choices a reader couldn't infer from the 
 - Mentioning or replying to the bot triggers a text reply; it also participates in `#general` with a 45-second channel cooldown.
 - `/llamar` and `/salir` control voice connection; role `Owners:purple_heart:` auto-joins when its member enters voice.
 - `/escuchar` and `/callar` toggle voice conversation, limited to the Owners role. Audio is processed in memory and sent to Gemini; the bot writes no local recordings.
+- `/probarvoz` checks the TTS and Discord audio output independently from microphone input.
 - Spoken replies use Gemini TTS and announce voice joins/listening state in `#general`.
 - `/ayuda` lists the bot commands. The application description is updated with the command list at startup.
 - Every third reply may contain a mild, situational joke; sensitive topics remain serious and insults never target protected or vulnerable traits.
