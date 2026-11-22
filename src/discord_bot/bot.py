@@ -32,6 +32,18 @@ APP_DESCRIPTION = (
 )
 
 
+def _ensure_opus_loaded() -> None:
+    if discord.opus.is_loaded():
+        return
+    try:
+        discord.opus.load_opus("libopus.so.0")
+    except OSError as error:
+        raise RuntimeError(
+            "No se pudo cargar libopus; la reproducción de voz no puede funcionar."
+        ) from error
+    logger.info("Loaded libopus for Discord voice playback.")
+
+
 def format_reply(text: str) -> str:
     """Keep generated messages below Discord's message-size limit."""
     text = text.strip()
@@ -123,6 +135,7 @@ async def _announce_voice_join(
 
 
 def build_bot() -> commands.Bot:
+    _ensure_opus_loaded()
     intents = discord.Intents.default()
     intents.message_content = True
     intents.voice_states = True

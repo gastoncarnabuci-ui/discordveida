@@ -98,6 +98,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_registers_one_copy_of_each_helped_command(self) -> None:
         bot = build_bot()
         self.addAsyncCleanup(bot.close)
+        self.assertTrue(discord.opus.is_loaded())
         commands = bot.tree.get_commands()
         self.assertEqual(
             {command.name for command in commands},
