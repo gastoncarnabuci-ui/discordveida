@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import discord
 from google.genai import errors
 
+from discord_bot import voice_input
 from discord_bot.ai import AnswerService, MODEL, TTS_MODEL, TTS_VOICE
 from discord_bot.bot import APP_DESCRIPTION, build_bot
 from discord_bot.voice_input import (
@@ -117,7 +118,29 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         sink.cleanup()
         await asyncio.sleep(0)
 
-    async def test_bot_registers_one_copy_of_each_helped_command(self) -> None:
+    async def test_voice_quota_skips_requests_over_limit(self) -> None:
+        voice_input._voice_request_timestamps.clear()
+        received: list[int] = []
+        member = SimpleNamespace(id=77, bot=False)
+        voice_client = SimpleNamespace(is_playing=lambda: False)
+        guild = SimpleNamespace(
+            voice_client=voice_client,
+            get_member=lambda user_id: member if user_id == member.id else None,
+        )
+        bot = SimpleNamespace(get_guild=lambda guild_id: guild)
+
+        async def handle(user_id: int, wav: bytes) -> None:
+            received.append(user_id)
+
+        sink = VoiceConversationSink(bot, 22, handle)
+        for _ in range(voice_input.MAX_VOICE_REQUESTS_PER_MINUTE + 1):
+            await sink._process_utterance(member.id, b"\x00" * MIN_UTTERANCE_BYTES)
+
+        self.assertEqual(len(received), voice_input.MAX_VOICE_REQUESTS_PER_MINUTE)
+        sink.cleanup()
+        voice_input._voice_request_timestamps.clear()
+
+    async def test_bot_registers_one_copy_of_each_command(self) -> None:
         bot = build_bot()
         self.addAsyncCleanup(bot.close)
         self.assertTrue(discord.opus.is_loaded())
