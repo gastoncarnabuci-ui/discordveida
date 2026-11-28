@@ -1,60 +1,72 @@
 # Discord Answer Bot
 
-A Python Discord bot that answers questions in Spanish with an original, dryly sarcastic supercomputer persona.
+Bot de Discord en Python que responde en español con humor seco y sarcástico. Parte Python (el bot) y parte Node (una API y una base de datos que el bot no usa).
 
 ## Run & Operate
 
-- `uv run python -m discord_bot` — run the Discord bot
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm run typecheck` — full typecheck across all packages
-- `pnpm run build` — typecheck + build all packages
-- `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required secrets: `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`
-- Slash commands are synced only to joined servers to avoid duplicate global entries.
+- `uv run --locked python -m discord_bot` — corre el bot (es lo que arranca el workflow "Discord Bot")
+- Secrets requeridos: `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`
+- Opcionales: `VOICE_AUTOJOIN_ROLE_NAME`, `VOICE_AUTOJOIN_ROLE_ID`, `VOICE_ANNOUNCEMENT_CHANNEL_ID`
+- No apretar Run más de una vez, y detener el workflow desde Replit antes de volver a probar. Cerrar la pestaña no garantiza que se apague.
+- Verificar AI Studio antes de probar: si RPD está al tope, cualquier prueba da 429.
+- Parte Node (no la usa el bot): `pnpm --filter @workspace/api-server run dev` (puerto 8080), `pnpm run typecheck`, `pnpm run build`, `pnpm --filter @workspace/db run push` (solo dev).
 
-## Stack
+## Modelos y cuota
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
-- Python 3.13, `discord.py`, Google `google-genai` SDK
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- Texto: `gemini-4-hydrogen`. Voz (TTS): `gemini-3.8-flash-tts`.
+- Plan gratuito: texto 5 RPM / 20 RPD; voz 3 RPM / 10 RPD (por proyecto, no por clave).
+- La escucha (`/escuchar`) es la que más consume: cada frase que pasa el filtro es una llamada.
+- Cupo global de escucha: 8 solicitudes por minuto (`voice_input.py`), mínimo de frase 1.5 s.
 
-## Where things live
+## Estado de la voz (abierto)
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+- La conexión de voz se completa, pero la sesión DAVE nunca llega a `ready=True`. El gateway manda `SESSION_DESCRIPTION` (versión 1), y los commits MLS (op 29) se procesan sin error, pero no llega `MLS_WELCOME` (op 30).
+- Por eso todo el audio entrante se descarta antes de llamar a `decrypt()`.
+- Versiones verificadas: `discord-py 2.7.1`, `davey 0.2.0`, fork `discord-ext-voice-recv-dave` en el commit `f19aff9e`. No hay incompatibilidad evidente.
+- Diagnóstico temporal instalado en `.pythonlibs` (no en Git). Revertirlo antes de cualquier commit.
 
-## Architecture decisions
+## Dónde están las cosas
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
+- `src/discord_bot/__main__.py`: entrada (`python -m discord_bot`).
+- `src/discord_bot/bot.py`: comandos, eventos, `#general`, roles Owners.
+- `src/discord_bot/ai.py`: única parte que llama a Gemini (texto, voz de entrada, TTS). Cooldown por usuario y reintentos.
+- `src/discord_bot/voice.py`: cola de salida de voz.
+- `src/discord_bot/voice_input.py`: recepción de audio por usuario, cupo y mínimo de frase.
+- `tests/`: unit tests. No validan DAVE; eso solo se prueba en una llamada real.
 
-## Product
+## Decisiones de arquitectura
 
-- `/preguntar` lets a server member ask the bot a question.
-- Mentioning or replying to the bot triggers a text reply; it also participates in `#general` with a 45-second channel cooldown.
-- `/llamar` and `/salir` control voice connection; role `Owners:purple_heart:` auto-joins when its member enters voice.
-- `/escuchar` and `/callar` toggle voice conversation, limited to the Owners role. Audio is processed in memory and sent to Gemini; the bot writes no local recordings.
-- `/probarvoz` checks the TTS and Discord audio output independently from microphone input.
-- Spoken replies use Gemini TTS and announce voice joins/listening state in `#general`.
-- `/ayuda` lists the bot commands. The application description is updated with the command list at startup.
-- Every third reply may contain a mild, situational joke; sensitive topics remain serious and insults never target protected or vulnerable traits.
-- Answers prioritize accuracy and clearly state uncertainty; the bot does not have live web access.
-- The bot uses a playful, sarcastic voice without slurs, identity-based insults, or imitating a named character.
+- El cupo de voz es un `deque` a nivel de módulo: es por proceso, no por servidor. Con un solo servidor alcanza.
+- La personalidad vive en `SYSTEM_PROMPT` (`ai.py`). Apagar voz o bajar llamadas no cambia el tono.
+- Los errores 429 se loguean sin reintentar en el sábado 19 de diciembre; hoy se reintentan y gastan cuota.
+- Hay dos cosas que no conviene mezclar: la cuota de texto y la de voz son proyectos distintos a futuro, para aislar fallos.
 
-## User preferences
+## Producto
 
-- The user wants a sarcastic, ironic personality that still prioritizes correct answers.
+- `/preguntar`: pregunta a Gemini en texto. Si el bot está en voz, también habla.
+- Menciones y respuestas al bot: respuesta de texto.
+- `#general`: hoy responde a cualquier mensaje cada 45 segundos. Está planificado cambiarlo a solo menciones y respuestas (sábado 12 de diciembre).
+- `/llamar` y `/salir`: conectar y desconectar (solo rol Owners).
+- `/escuchar` y `/callar`: activar y pausar la escucha (solo Owners). El audio se procesa en memoria; no se guardan grabaciones.
+- `/probarvoz`: frase corta para comprobar la salida de voz (una llamada de TTS).
+- `/ayuda`: lista de comandos.
+- Personalidad: sarcástica y seca, la respuesta correcta va primero. Sin insultos a rasgos personales ni a temas sensibles.
+
+## Preferencias del usuario
+
+- Personalidad sarcástica e irónica, que sigue priorizando respuestas correctas.
+- Quiere que el bot consuma lo mínimo posible sin perder personalidad.
+
+## Pendientes
+
+- Resolver DAVE (ver "Estado de la voz").
+- Cambios de cuota de los sábados (ver plan).
+- Nombre "Beida": que responda al decirlo en la llamada (requiere detector local, no está hecho).
+- Historial por usuario en base de datos (no está hecho; hoy el contexto es temporal).
 
 ## Gotchas
 
-- Enable the Message Content Intent in Discord's Developer Portal for mention-based replies.
-- Gemini requests use the quota and billing associated with `GEMINI_API_KEY`.
-- Voice features require DAVE-compatible receive support, Discord Connect/Speak permissions, ffmpeg, and a writable `#general` channel.
-- Conversation context is temporary and isolated by user and channel; it resets when the bot restarts.
-
-## Pointers
-
-- See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details
+- Message Content Intent habilitado en el Developer Portal (para menciones).
+- La cuota de Gemini es la del proyecto asociado a `GEMINI_API_KEY`.
+- La voz de entrada requiere DAVE, permisos de Connect/Speak, ffmpeg y libopus (ambos están en `.replit`).
+- El contexto de conversación es temporal y se borra al reiniciar.
