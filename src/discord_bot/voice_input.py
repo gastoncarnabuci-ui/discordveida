@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 import wave
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 import discord
@@ -15,8 +17,10 @@ SAMPLE_RATE = 48_000
 CHANNELS = 2
 SAMPLE_WIDTH = 2
 SILENCE_WINDOW_SECONDS = 0.8
-MIN_UTTERANCE_SECONDS = 0.25
+MIN_UTTERANCE_SECONDS = 1.5
 MAX_UTTERANCE_SECONDS = 10
+MAX_VOICE_REQUESTS_PER_MINUTE = 8
+VOICE_REQUEST_WINDOW_SECONDS = 60
 MIN_UTTERANCE_BYTES = int(
     SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH * MIN_UTTERANCE_SECONDS
 )
@@ -25,6 +29,7 @@ MAX_UTTERANCE_BYTES = int(
 )
 
 UtteranceHandler = Callable[[int, bytes], Awaitable[None]]
+_voice_request_timestamps: deque[float] = deque()
 
 
 def pcm_to_wav(pcm: bytes) -> bytes:
@@ -134,7 +139,21 @@ class VoiceConversationSink(voice_recv.AudioSink):
         if guild is None or guild.get_member(user_id) is None:
             return
         try:
-            await self._on_utterance(user_id, pcm_to_wav(pcm))
+            wav = pcm_to_wav(pcm)
+            now = time.monotonic()
+            window_start = now - VOICE_REQUEST_WINDOW_SECONDS
+            while (
+                _voice_request_timestamps
+                and _voice_request_timestamps[0] < window_start
+            ):
+                _voice_request_timestamps.popleft()
+            if len(_voice_request_timestamps) >= MAX_VOICE_REQUESTS_PER_MINUTE:
+                logger.info(
+                    "Skipped voice request because the global per-minute quota was reached."
+                )
+                return
+            _voice_request_timestamps.append(now)
+            await self._on_utterance(user_id, wav)
         except asyncio.CancelledError:
             raise
         except Exception as error:
