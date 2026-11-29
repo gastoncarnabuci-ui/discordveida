@@ -1,0 +1,132 @@
+2026-11-29 22:25:44,842 INFO discord_answers_bot: Loaded libopus for Discord voice playback.
+2026-11-29 22:25:44,844 INFO discord.client: logging in using static token
+2026-11-29 22:25:45,415 INFO discord_answers_bot: Removed global command copies; commands are server-only.
+2026-11-29 22:25:45,867 INFO discord_answers_bot: Updated the application description with the command list.
+2026-11-29 22:25:46,292 INFO discord.gateway: Shard ID None has connected to Gateway (Session ID: a540123c5231a215dc6abe3d7c7b389a).
+2026-11-29 22:25:48,448 INFO discord_answers_bot: Synchronized 7 command(s) to a server for immediate visibility.
+2026-11-29 22:25:48,448 INFO discord_answers_bot: Connected as Veida (ID: 1571037805138812968).
+2026-11-29 22:26:46,430 INFO discord.voice_state: Connecting to voice...
+2026-11-29 22:26:46,431 INFO discord.voice_state: Starting voice handshake... (connection attempt 1)
+2026-11-29 22:26:46,692 INFO discord.voice_state: Voice handshake complete. Endpoint found: c-eze07-e1bdbce9.discord.media:2096
+2026-11-29 22:26:47,710 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,711 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,711 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,711 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,711 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,913 DEBUG discord.dave_handshake: DAVE voice websocket event=SESSION_DESCRIPTION op=4 dave_protocol_version=1 protocol_version=None epoch=None transition_id=None
+2026-11-29 22:26:47,913 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=reinit_dave_session:before:v1 | connected=False listening=False conn_state=got_ip_discovery dave_v=1 session_is_none=True ready=False can_encrypt=False status=None epoch=None pending=[] users=2 has_key=True
+2026-11-29 22:26:47,918 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=reinit_dave_session:after:v1 | connected=False listening=False conn_state=got_ip_discovery dave_v=1 session_is_none=False ready=False can_encrypt=False status=SessionStatus.inactive epoch=None pending=[] users=2 has_key=True
+2026-11-29 22:26:47,919 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=ws_session_description:v1 | connected=False listening=False conn_state=got_ip_discovery dave_v=1 session_is_none=False ready=False can_encrypt=False status=SessionStatus.inactive epoch=None pending=[] users=2 has_key=True
+2026-11-29 22:26:47,920 INFO discord.voice_state: Voice connection complete.
+2026-11-29 22:26:47,920 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:47,921 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=ws_mls_external_sender | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=False can_encrypt=False status=SessionStatus.pending epoch=0 pending=[] users=2 has_key=True
+2026-11-29 22:26:47,922 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=join_voice_channel:connected | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=False can_encrypt=False status=SessionStatus.pending epoch=0 pending=[] users=2 has_key=True
+2026-11-29 22:26:47,924 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE +0ms event=monitor_start | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=False can_encrypt=False status=SessionStatus.pending epoch=0 pending=[] users=2 has_key=True
+2026-11-29 22:26:48,194 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=ws_mls_welcome:3 | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=False status=SessionStatus.active epoch=4 pending=[(3, 1)] users=2 has_key=True
+2026-11-29 22:26:48,328 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE +403ms event=poll_change diff=[pending_transitions:()->((3, 1),) session_ready:False->True session_status:'SessionStatus.pending'->'SessionStatus.active' session_epoch:'0'->'4'] | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=False status=SessionStatus.active epoch=4 pending=[(3, 1)] users=2 has_key=True
+2026-11-29 22:26:48,395 DEBUG discord.dave_handshake: DAVE voice websocket event=DAVE_EXECUTE_TRANSITION op=22 dave_protocol_version=None protocol_version=None epoch=None transition_id=3
+2026-11-29 22:26:48,395 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=execute_transition:3 | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:26:48,397 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:48,530 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE +605ms event=poll_change diff=[pending_transitions:((3, 1),)->() session_can_encrypt:False->True] | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:26:49,736 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:55,332 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:26:55,388 INFO discord.ext.voice_recv.gateway: Voice websocket payload has extra keys
+2026-11-29 22:27:07,983 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE +20059ms event=monitor_stop diff=[(no state changes)] | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:32,717 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=listen_start | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:32,720 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=0 dave_passthrough=0 dave_drops={'decrypt_failed': 1} sink_total=0 sink_valid_audio=0 sink_silent=0 sink_invalid=0 sink_playing_ignored=0 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:32,721 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:32,742 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:32,751 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=33 dave_passthrough=0 dave_drops={'decrypt_failed': 5} sink_total=38 sink_valid_audio=33 sink_silent=5 sink_invalid=0 sink_playing_ignored=0 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:32,753 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:32,767 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:32,781 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:32,784 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:32,991 INFO discord_bot.voice: Synthesizing TTS speech (20 chars).
+2026-11-29 22:27:33,564 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:34,088 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:34,120 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=66 dave_passthrough=0 dave_drops={'decrypt_failed': 8} sink_total=78 sink_valid_audio=66 sink_silent=12 sink_invalid=0 sink_playing_ignored=0 last_peak=12600 last_rms=1122.65 stage=forwarded_to_ai valid_audio=True is_silence=False buffer_bytes=299520 duration_s=1.56 wav_bytes=299564
+2026-11-29 22:27:34,121 INFO discord_bot.voice_input: Dispatching voice utterance for user 695773772589826088 (1.56s, 299564 WAV bytes).
+2026-11-29 22:27:34,122 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:34,204 WARNING discord.ext.voice_recv.opus: Buffered packets were lost while flushing
+2026-11-29 22:27:34,204 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=66 dave_passthrough=0 dave_drops={'decrypt_failed': 9} sink_total=79 sink_valid_audio=66 sink_silent=13 sink_invalid=0 sink_playing_ignored=0 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:34,206 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:34,382 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=74 dave_passthrough=0 dave_drops={'decrypt_failed': 12} sink_total=87 sink_valid_audio=74 sink_silent=13 sink_invalid=0 sink_playing_ignored=0 last_peak=15752 last_rms=5978.32 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:34,383 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:34,566 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:35,567 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:36,046 WARNING discord_bot.ai: Gemini temporarily unavailable (status=503); retry 1/2.
+2026-11-29 22:27:36,514 INFO discord_bot.voice: Generated voice WAV audio (117148 bytes).
+2026-11-29 22:27:36,567 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:36,767 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=174 dave_passthrough=0 dave_drops={'decrypt_failed': 12} sink_total=188 sink_valid_audio=175 sink_silent=13 sink_invalid=0 sink_playing_ignored=0 last_peak=7 last_rms=1.28 stage=sink_receive valid_audio=True frame_bytes=3840
+2026-11-29 22:27:37,052 INFO discord_bot.voice: Started Discord voice playback.
+2026-11-29 22:27:37,053 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:37,569 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:38,570 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:39,571 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:39,793 WARNING discord_bot.ai: Gemini temporarily unavailable (status=503); retry 2/2.
+2026-11-29 22:27:40,572 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:41,295 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:41,572 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:42,444 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=174 dave_passthrough=0 dave_drops={'decrypt_failed': 12} sink_total=197 sink_valid_audio=175 sink_silent=22 sink_invalid=0 sink_playing_ignored=9 last_peak=0 last_rms=0.0 stage=sink_receive valid_audio=False frame_bytes=3840
+2026-11-29 22:27:42,446 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=174 dave_passthrough=0 dave_drops={'decrypt_failed': 13} sink_total=197 sink_valid_audio=175 sink_silent=22 sink_invalid=0 sink_playing_ignored=9 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:42,447 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:42,573 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:43,096 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=206 dave_passthrough=0 dave_drops={'decrypt_failed': 17} sink_total=229 sink_valid_audio=207 sink_silent=22 sink_invalid=0 sink_playing_ignored=41 last_peak=20350 last_rms=6381.11 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:43,098 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:43,574 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+[aist#0:0/pcm_s16le @ 0x1bdb6880] Guessed Channel Layout: mono
+2026-11-29 22:27:44,082 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=255 dave_passthrough=0 dave_drops={'decrypt_failed': 18} sink_total=278 sink_valid_audio=256 sink_silent=22 sink_invalid=0 sink_playing_ignored=91 last_peak=1 last_rms=0.08 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:44,085 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:44,102 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=257 dave_passthrough=0 dave_drops={'decrypt_failed': 19} sink_total=280 sink_valid_audio=258 sink_silent=22 sink_invalid=0 sink_playing_ignored=93 last_peak=1 last_rms=0.08 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:44,103 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:44,127 INFO discord_bot.voice: Discord voice playback finished.
+2026-11-29 22:27:44,127 INFO discord.player: ffmpeg process 794 successfully terminated with return code of 0.
+2026-11-29 22:27:44,288 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:44,575 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:44,885 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=263 dave_passthrough=0 dave_drops={'decrypt_failed': 21} sink_total=291 sink_valid_audio=264 sink_silent=27 sink_invalid=0 sink_playing_ignored=93 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:44,886 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:45,576 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:46,577 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:47,442 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=285 dave_passthrough=0 dave_drops={'decrypt_failed': 24} sink_total=322 sink_valid_audio=286 sink_silent=36 sink_invalid=0 sink_playing_ignored=93 last_peak=6380 last_rms=862.76 stage=forwarded_to_ai valid_audio=True is_silence=False buffer_bytes=161280 duration_s=0.84 wav_bytes=161324
+2026-11-29 22:27:47,445 INFO discord_bot.voice_input: Dispatching voice utterance for user 695773772589826088 (0.84s, 161324 WAV bytes).
+2026-11-29 22:27:47,578 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:48,579 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:49,139 WARNING discord_bot.ai: Gemini voice request failed (status=503): 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+2026-11-29 22:27:49,140 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=285 dave_passthrough=0 dave_drops={'decrypt_failed': 24} sink_total=322 sink_valid_audio=286 sink_silent=36 sink_invalid=0 sink_playing_ignored=93 last_peak=6380 last_rms=862.76 stage=queued_for_tts answer_chars=98
+2026-11-29 22:27:49,142 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:49,144 INFO discord_bot.voice: Synthesizing TTS speech (98 chars).
+2026-11-29 22:27:49,145 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:49,580 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:49,678 WARNING discord_bot.ai: Gemini temporarily unavailable (status=503); retry 1/2.
+2026-11-29 22:27:49,704 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=285 dave_passthrough=0 dave_drops={'decrypt_failed': 25} sink_total=323 sink_valid_audio=286 sink_silent=37 sink_invalid=0 sink_playing_ignored=93 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:49,706 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:50,429 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:50,581 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:51,582 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:52,224 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=316 dave_passthrough=0 dave_drops={'decrypt_failed': 28} sink_total=364 sink_valid_audio=318 sink_silent=46 sink_invalid=0 sink_playing_ignored=93 last_peak=0 last_rms=0.0 stage=sink_receive valid_audio=False frame_bytes=3840
+2026-11-29 22:27:52,226 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=316 dave_passthrough=0 dave_drops={'decrypt_failed': 29} sink_total=364 sink_valid_audio=318 sink_silent=46 sink_invalid=0 sink_playing_ignored=93 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:52,228 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:52,583 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:52,722 INFO discord_bot.voice: Generated voice WAV audio (430108 bytes).
+2026-11-29 22:27:52,724 INFO discord_bot.voice: Started Discord voice playback.
+[aist#0:0/pcm_s16le @ 0x20002940] Guessed Channel Layout: mono
+2026-11-29 22:27:53,004 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,125 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,244 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,272 WARNING discord_bot.ai: Gemini temporarily unavailable (status=503); retry 2/2.
+2026-11-29 22:27:53,364 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,524 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,584 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:53,666 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:53,785 ERROR discord.ext.voice_recv.reader: Voice packet decryption failed
+2026-11-29 22:27:54,237 INFO discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=353 dave_passthrough=0 dave_drops={'decrypt_failed': 32} sink_total=408 sink_valid_audio=355 sink_silent=53 sink_invalid=0 sink_playing_ignored=111 last_peak=0 last_rms=0.0 stage=sink_receive valid_audio=False frame_bytes=3840
+2026-11-29 22:27:54,242 WARNING discord_bot.voice_packet_diag: TEMP_VOICE_DIAG guild=1488399010648686736 user=695773772589826088 dave_decrypted=353 dave_passthrough=0 dave_drops={'decrypt_failed': 33} sink_total=408 sink_valid_audio=355 sink_silent=53 sink_invalid=0 sink_playing_ignored=112 last_peak=0 last_rms=0.0 stage=dave_drop reason=decrypt_failed session_is_none=False ready=True dave_v=1
+2026-11-29 22:27:54,244 WARNING discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=decoder_drop:decrypt_failed:member=695773772589826088 | connected=True listening=True conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:54,585 INFO discord.ext.voice_recv.reader: Received an unexpected RTCP packet category
+2026-11-29 22:27:54,773 INFO google_genai.models: AFC is enabled with max remote calls: 10.
+2026-11-29 22:27:55,548 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=listen_stop | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:55,548 INFO discord_bot.voice_state_monitor: TEMP_VOICE_STATE event=listen_stop | connected=True listening=False conn_state=connected dave_v=1 session_is_none=False ready=True can_encrypt=True status=SessionStatus.active epoch=4 pending=[] users=2 has_key=True
+2026-11-29 22:27:55,554 INFO discord_bot.voice_input: TEMP_RAW_PACKET_WINDOW guild=1488399010648686736 window_s=30.0 final=True sink_packets=409 sink_pcm_bytes=1570560 raw_decrypted_payload_bytes=46435 user_none_packets=0 users=[695773772589826088] dave_decrypted_delta=353 dave_drops_delta=33 dave_drops_total={'decrypt_failed': 33} verdict=stream_reached_sink
+2026-11-29 22:28:01,545 INFO discord_bot.voice: Discord voice playback finished.
+2026-11-29 22:28:01,545 INFO discord.player: ffmpeg process 806 successfully terminated with return code of 0.
+^[[A

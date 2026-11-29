@@ -86,12 +86,20 @@ def _make_temp_tracker(
     text_limit: int = 20,
     tts_limit: int = 10,
     rpm_limit: int = 10,
+    text_rpm_limit: int | None = None,
+    tts_rpm_limit: int | None = None,
+    text_interval_seconds: float = 0.0,
+    tts_interval_seconds: float = 0.0,
 ) -> QuotaTracker:
     return QuotaTracker(
         quota_file=Path(tmp_dir) / "quota.json",
         text_limit=text_limit,
         tts_limit=tts_limit,
         rpm_limit=rpm_limit,
+        text_rpm_limit=text_rpm_limit,
+        tts_rpm_limit=tts_rpm_limit,
+        text_interval_seconds=text_interval_seconds,
+        tts_interval_seconds=tts_interval_seconds,
         now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
     )
 
@@ -151,7 +159,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
                 raise errors.ClientError(429, {})
 
             fake.aio.models.generate_content = fail_429
-            reply_429 = await service.answer(10, 20, "¿Hola?")
+            reply_429 = await service.answer(10, 20, "¿Qué temperatura hace en Marte?")
             self.assertEqual(attempts_429, 1)
             self.assertIn("cuota", reply_429.lower())
 
@@ -666,7 +674,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             responses = iter(
                 [
                     SimpleNamespace(text='{"transcript":"","answer":""}'),
-                    SimpleNamespace(text='{"transcript":"Hola bot","answer":"Qué tal."}'),
+                    SimpleNamespace(text='{"transcript":"¿Cuánto falta?","answer":"Qué tal."}'),
                 ]
             )
 
@@ -1259,6 +1267,453 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             mock_enqueue.assert_awaited_once()
             spoken_text = mock_enqueue.await_args.args[1]
             self.assertTrue(spoken_text.startswith("Gaston, "), spoken_text)
+
+    async def test_503_falls_back_to_flash_lite_refunds_quota_on_total_failure_and_skips_tts(self) -> None:
+        from discord_bot.ai import FALLBACK_MODEL, gemini_error_reply
+
+        self.assertIn("saturados", gemini_error_reply(503).lower())
+        self.assertNotIn("revisa la clave", gemini_error_reply(503).lower())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = _make_temp_tracker(tmp_dir, text_limit=5, tts_limit=2, rpm_limit=20)
+            service = AnswerService(quota_tracker=tracker, sleep_fn=AsyncMock())
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+            original_generate = fake.aio.models.generate_content
+            called_models: list[str] = []
+
+            async def model_503_then_fallback(**kwargs: object) -> SimpleNamespace:
+                called_models.append(str(kwargs["model"]))
+                if kwargs["model"] == MODEL:
+                    raise errors.ServerError(503, {})
+                return await original_generate(**kwargs)
+
+            fake.aio.models.generate_content = model_503_then_fallback
+            text, ok = await service.answer_audio_result(12, 22, b"input-wav")
+            self.assertTrue(ok)
+            self.assertEqual(text, "No tengo acceso al reloj.")
+            self.assertEqual(called_models, [MODEL, MODEL, MODEL, FALLBACK_MODEL])
+            self.assertEqual(tracker.snapshot()["text"], 1)
+
+            # If both primary and fallback fail with 503, quota is refunded and ok=False
+            async def always_503(**kwargs: object) -> SimpleNamespace:
+                raise errors.ServerError(503, {})
+
+            fake.aio.models.generate_content = always_503
+            service._last_request.clear()
+            err_text, err_ok = await service.answer_audio_result(12, 22, b"input-wav")
+            self.assertFalse(err_ok)
+            self.assertIn("503", err_text)
+            self.assertEqual(tracker.snapshot()["text"], 1)
+
+            with self.assertRaises(errors.ServerError):
+                await service.synthesize_speech("Prueba fallida")
+            self.assertEqual(tracker.snapshot()["tts"], 0)
+            await service.close()
+
+    async def test_voice_utterance_ai_error_sends_text_instead_of_tts_and_dave_suppresses_sporadic_drops(self) -> None:
+        from discord_bot import dave_voice
+        from discord_bot.voice_packet_diag import VoicePacketDiagnostics
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = _make_temp_tracker(tmp_dir, text_limit=5, tts_limit=2, rpm_limit=20)
+            answer_service = AnswerService(quota_tracker=tracker, sleep_fn=AsyncMock())
+            fake = FakeClient()
+            answer_service._client = fake  # type: ignore[assignment]
+
+            async def always_503(**kwargs: object) -> SimpleNamespace:
+                raise errors.ServerError(503, {})
+
+            fake.aio.models.generate_content = always_503
+
+            with (
+                patch("discord.opus.is_loaded", return_value=True),
+                patch("discord.opus.load_opus"),
+            ):
+                bot = build_bot(answer_service=answer_service)
+            self.addAsyncCleanup(bot.close)
+
+            escuchar_cmd = next(c for c in bot.tree.get_commands() if c.name == "escuchar")
+            owner_role = SimpleNamespace(id=1, name="Owners:purple_heart:")
+            text_channel = SimpleNamespace(id=300, name="general", send=AsyncMock())
+
+            class FakeVoiceClient(voice_recv.VoiceRecvClient):
+                def __init__(self, voice_ch: object) -> None:
+                    self.channel = voice_ch
+                    self.captured_sink = None
+                    self.wait_until_dave_ready = AsyncMock(return_value=True)
+
+                def listen(self, sink: object) -> None:
+                    self.captured_sink = sink
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def is_listening(self) -> bool:
+                    return False
+
+            voice_ch = SimpleNamespace(id=888, mention="<#888>")
+            vc = FakeVoiceClient(voice_ch)
+            author = SimpleNamespace(id=50, bot=False, display_name="Gaston", name="gaston_ui")
+            guild = SimpleNamespace(
+                id=77,
+                voice_client=vc,
+                me=None,
+                text_channels=[text_channel],
+                get_member=lambda uid: author if uid == author.id else None,
+            )
+            owner = MagicMock(spec=discord.Member)
+            owner.display_name = "Gaston"
+            owner.roles = [owner_role]
+            owner.voice = SimpleNamespace(channel=voice_ch)
+            interaction = SimpleNamespace(
+                guild=guild,
+                guild_id=guild.id,
+                channel=text_channel,
+                user=owner,
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+
+            with (
+                patch.object(type(bot), "get_guild", return_value=guild),
+                patch.object(VoiceOutput, "enqueue", new=AsyncMock(return_value=True)) as mock_enqueue,
+            ):
+                await escuchar_cmd.callback(interaction)  # type: ignore[arg-type]
+                mock_enqueue.reset_mock()
+                text_channel.send.reset_mock()
+                assert vc.captured_sink is not None
+                await vc.captured_sink._on_utterance(author.id, b"RIFFfakewav")
+                vc.captured_sink.cleanup()
+                await asyncio.sleep(0)
+
+            mock_enqueue.assert_not_awaited()
+            text_channel.send.assert_awaited_once()
+            sent_fallback = text_channel.send.await_args.args[0]
+            self.assertIn("Gaston,", sent_fallback)
+            self.assertIn("503", sent_fallback)
+
+        # DAVE decoder ignores unencrypted Opus silence frames and avoids WARNING spam post-ready
+        diag = VoicePacketDiagnostics(report_interval_seconds=0.0)
+        member = SimpleNamespace(id=12345)
+        session = SimpleNamespace(
+            ready=True,
+            can_passthrough=lambda uid: False,
+            decrypt=MagicMock(side_effect=[b"ok1", RuntimeError("dtx"), b"ok2", RuntimeError("dtx2")]),
+        )
+        conn = SimpleNamespace(dave_session=session, dave_protocol_version=1)
+        fake_vc = SimpleNamespace(
+            _connection=conn,
+            guild=SimpleNamespace(id=1, get_member=lambda uid: member),
+            client=SimpleNamespace(get_user=lambda uid: None),
+            _get_id_from_ssrc=lambda ssrc: member.id,
+        )
+        fake_sink = SimpleNamespace(voice_client=fake_vc, wants_opus=lambda: True)
+        fake_router = SimpleNamespace(sink=fake_sink)
+
+        with (
+            patch.object(dave_voice, "has_dave", True),
+            patch.object(dave_voice, "MediaType", SimpleNamespace(audio="audio")),
+            patch.object(dave_voice, "get_voice_packet_diagnostics", return_value=diag),
+            patch.object(
+                dave_voice,
+                "VoiceData",
+                lambda pkt, src, pcm=b"": SimpleNamespace(packet=pkt, source=src, pcm=pcm),
+            ),
+        ):
+            decoder = dave_voice.DavePacketDecoder(fake_router, 111)
+            decoder._get_cached_member = lambda: member
+            decoder._decode_packet = lambda pkt: (pkt, b"pcm")
+            decoder._drop_packet = lambda pkt, warn_dave=False: SimpleNamespace(packet=pkt, source=None, pcm=b"")
+
+            silence_pkt = SimpleNamespace(sequence=1, timestamp=1, decrypted_data=b"\xf8\xff\xfe", is_silence=lambda: False)
+            out_silence = decoder._process_packet(silence_pkt)
+            self.assertEqual(out_silence.source, member)
+            self.assertEqual(session.decrypt.call_count, 0)
+
+            with self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as diag_logs:
+                for seq in range(2, 6):
+                    pkt = SimpleNamespace(sequence=seq, timestamp=seq * 960, decrypted_data=b"cipher", is_silence=lambda: False)
+                    decoder._process_packet(pkt)
+
+            warnings = [line for line in diag_logs.output if "WARNING:" in line]
+            self.assertEqual(warnings, [])
+            snap = diag.get_snapshot(1, member.id)
+            self.assertEqual(snap["dave_decrypted_packets"], 2)
+            self.assertEqual(snap["dave_dropped_packets"]["decrypt_failed"], 2)
+
+    async def test_default_free_tier_models_and_env_override(self) -> None:
+        import os
+        from discord_bot.ai import FALLBACK_MODEL, FALLBACK_TTS_MODEL
+
+        self.assertEqual(MODEL, "gemini-3.1-flash-lite")
+        self.assertEqual(TTS_MODEL, "gemini-3.8-flash-lite-tts")
+        self.assertEqual(FALLBACK_MODEL, "gemini-4-hydrogen")
+        self.assertEqual(FALLBACK_TTS_MODEL, "gemini-3.8-flash-tts")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    "GEMINI_MODEL": "gemini-3.1-flash-lite",
+                    "GEMINI_FALLBACK_MODEL": "gemini-4-hydrogen",
+                    "GEMINI_TTS_MODEL": "gemini-3.8-flash-lite-tts",
+                    "GEMINI_TTS_VOICE": "Fenrir",
+                },
+                clear=False,
+            ):
+                service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+                self.assertEqual(service.model, "gemini-3.1-flash-lite")
+                self.assertEqual(service.fallback_model, "gemini-4-hydrogen")
+                self.assertEqual(service.tts_model, "gemini-3.8-flash-lite-tts")
+                self.assertEqual(service.tts_voice, "Fenrir")
+                await service.close()
+
+    async def test_canned_simple_greetings_skip_api_and_tts_cache_reuses_prerecorded_wav(self) -> None:
+        from discord_bot.canned_responses import TtsAudioCache
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = _make_temp_tracker(tmp_dir, text_limit=5, tts_limit=5)
+            cache = TtsAudioCache(cache_dir=Path(tmp_dir) / "tts_cache", enabled=True)
+            service = AnswerService(quota_tracker=tracker, tts_cache=cache)
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+
+            greeting_reply = await service.answer(1, 2, "Hola, ¿cómo estás?")
+            self.assertIn("cien por ciento", greeting_reply.lower())
+            self.assertEqual(len(fake.aio.models.calls), 0)
+            self.assertEqual(tracker.snapshot()["text"], 0)
+
+            # Voice transcript matching a simple greeting normalizes to the canned reply
+            async def return_greeting_json(**kwargs: object) -> SimpleNamespace:
+                if kwargs["model"] == service.tts_model:
+                    return await FakeModels.generate_content(fake.aio.models, **kwargs)
+                fake.aio.models.calls.append(kwargs)
+                return SimpleNamespace(
+                    text='{"transcript":"hola, cómo estás","answer":"Respuesta larga generada"}'
+                )
+
+            fake.aio.models.generate_content = return_greeting_json
+            voice_text, voice_ok = await service.answer_audio_result(9, 2, b"input-wav")
+            self.assertTrue(voice_ok)
+            self.assertEqual(voice_text, greeting_reply)
+            self.assertEqual(tracker.snapshot()["text"], 1)
+
+            # First synthesis generates & persists WAV; second call reuses disk/memory cache with 0 TTS calls
+            wav1 = await service.synthesize_speech(voice_text)
+            wav2 = await service.synthesize_speech(voice_text)
+            self.assertEqual(wav1, wav2)
+            self.assertEqual(wav1[:4], b"RIFF")
+            self.assertEqual(tracker.snapshot()["tts"], 1)
+            tts_calls = [c for c in fake.aio.models.calls if c["model"] == service.tts_model]
+            self.assertEqual(len(tts_calls), 1)
+
+            # Fresh cache instance pointing at the same directory also hits persisted WAV
+            reloaded_cache = TtsAudioCache(cache_dir=Path(tmp_dir) / "tts_cache", enabled=True)
+            service2 = AnswerService(
+                quota_tracker=_make_temp_tracker(tmp_dir, text_limit=5, tts_limit=5),
+                tts_cache=reloaded_cache,
+            )
+            service2._client = fake  # type: ignore[assignment]
+            wav3 = await service2.synthesize_speech(voice_text)
+            self.assertEqual(wav3, wav1)
+            tts_calls_after = [c for c in fake.aio.models.calls if c["model"] == service.tts_model]
+            self.assertEqual(len(tts_calls_after), 1)
+
+            await service.close()
+            await service2.close()
+
+    async def test_free_tier_interval_pacing_waits_automatically_between_voice_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            mono = 1000.0
+            sleeps: list[float] = []
+
+            async def fake_sleep(seconds: float) -> None:
+                nonlocal mono
+                sleeps.append(seconds)
+                mono += seconds
+
+            tracker = QuotaTracker(
+                quota_file=Path(tmp_dir) / "quota.json",
+                text_limit=20,
+                tts_limit=20,
+                text_rpm_limit=5,
+                tts_rpm_limit=5,
+                text_interval_seconds=35.0,
+                tts_interval_seconds=35.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+                monotonic_fn=lambda: mono,
+            )
+            service = AnswerService(quota_tracker=tracker, sleep_fn=fake_sleep)
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+
+            await service.answer(1, 2, "Primera pregunta técnica")
+            service._last_request.clear()
+            await service.answer(1, 2, "Segunda pregunta técnica")
+            self.assertTrue(any(abs(s - 35.0) < 0.01 for s in sleeps), sleeps)
+
+            sleeps.clear()
+            await service.synthesize_speech("Primera frase única para voz")
+            await service.synthesize_speech("Segunda frase única para voz")
+            self.assertTrue(any(abs(s - 35.0) < 0.01 for s in sleeps), sleeps)
+            await service.close()
+
+    async def test_voice_priority_pauses_shared_key_reactions_during_active_call(self) -> None:
+        import os
+        from discord_bot.reactions import MessageReactionService
+
+        react_calls: list[str] = []
+
+        async def mock_react_request(url: str, headers: dict[str, str], payload: dict[str, object]):
+            react_calls.append(url)
+            return (
+                200,
+                {
+                    "answers": {
+                        "should_react": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+                        "reaction": {"type": "choice", "choice": "agree", "confidence": 0.8},
+                    }
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "shared-key", "GEMINI_REACTIONS_API_KEY": ""},
+                clear=False,
+            ):
+                answer_service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+                shared_reaction_service = MessageReactionService(
+                    provider="decisions",
+                    cooldown_seconds=0.0,
+                    request_fn=mock_react_request,
+                )
+                with (
+                    patch("discord.opus.is_loaded", return_value=True),
+                    patch("discord.opus.load_opus"),
+                ):
+                    bot = build_bot(
+                        answer_service=answer_service,
+                        reaction_service=shared_reaction_service,
+                    )
+                self.addAsyncCleanup(bot.close)
+
+                bot_user = SimpleNamespace(id=1, name="VeidaBot")
+                author = SimpleNamespace(id=50, bot=False, display_name="Gaston", name="gaston_ui")
+                channel = SimpleNamespace(id=999, name="general")
+                active_vc = SimpleNamespace(is_connected=lambda: True)
+                guild = SimpleNamespace(id=77, text_channels=[channel], voice_client=active_vc)
+                msg = SimpleNamespace(
+                    author=author,
+                    mentions=[],
+                    reference=None,
+                    guild=guild,
+                    channel=channel,
+                    content="Qué buen mensaje mientras estamos en llamada",
+                    reply=AsyncMock(),
+                    add_reaction=AsyncMock(),
+                )
+                with (
+                    patch.object(type(bot), "user", new_callable=PropertyMock, return_value=bot_user),
+                    patch.object(type(bot), "guilds", new_callable=PropertyMock, return_value=[guild]),
+                ):
+                    await bot.on_message(msg)
+                    await asyncio.sleep(0.05)
+
+                msg.add_reaction.assert_not_awaited()
+                self.assertEqual(react_calls, [])
+
+                # Separate reaction key keeps reacting even during active voice call
+                separate_reaction_service = MessageReactionService(
+                    provider="decisions",
+                    api_key="separate-key",
+                    cooldown_seconds=0.0,
+                    request_fn=mock_react_request,
+                )
+                with (
+                    patch("discord.opus.is_loaded", return_value=True),
+                    patch("discord.opus.load_opus"),
+                ):
+                    bot2 = build_bot(
+                        answer_service=AnswerService(quota_tracker=_make_temp_tracker(tmp_dir)),
+                        reaction_service=separate_reaction_service,
+                    )
+                self.addAsyncCleanup(bot2.close)
+                with (
+                    patch.object(type(bot2), "user", new_callable=PropertyMock, return_value=bot_user),
+                    patch.object(type(bot2), "guilds", new_callable=PropertyMock, return_value=[guild]),
+                ):
+                    await bot2.on_message(msg)
+                    await asyncio.sleep(0.05)
+
+                msg.add_reaction.assert_awaited_once_with("👍")
+                self.assertEqual(len(react_calls), 1)
+
+    async def test_prerecorded_response_manager_integrates_into_on_message_without_quota_or_typing(self) -> None:
+        from discord_bot.canned_responses import PreRecordedResponseManager
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = _make_temp_tracker(tmp_dir, text_limit=1, tts_limit=1)
+            answer_service = AnswerService(quota_tracker=tracker)
+            answer_service.answer = AsyncMock(side_effect=AssertionError("Gemini answer() must not be called"))  # type: ignore[method-assign]
+
+            manager = PreRecordedResponseManager()
+            manager.register("estado", "Sistemas estables y cuota gratuita intacta.")
+            self.assertIsNotNone(manager.match("V.E.I.D.A, hola"))
+            self.assertIsNotNone(manager.match("¿Cómo estás?"))
+            self.assertEqual(manager.match("estado"), "Sistemas estables y cuota gratuita intacta.")
+
+            with (
+                patch("discord.opus.is_loaded", return_value=True),
+                patch("discord.opus.load_opus"),
+            ):
+                bot = build_bot(
+                    answer_service=answer_service,
+                    prerecorded_responses=manager,
+                )
+            self.addAsyncCleanup(bot.close)
+
+            bot_user = SimpleNamespace(id=1, name="VeidaBot")
+            author = SimpleNamespace(id=50, bot=False, display_name="Gaston", name="gaston_ui")
+            typing_spy = MagicMock()
+            channel = SimpleNamespace(id=999, name="general", typing=typing_spy)
+            guild = SimpleNamespace(id=77, text_channels=[channel], voice_client=None)
+
+            for content in ("<@1> hola", "<@1> ¿Cómo estás?", "<@1> estado"):
+                msg = SimpleNamespace(
+                    author=author,
+                    mentions=[bot_user],
+                    reference=None,
+                    guild=guild,
+                    channel=channel,
+                    content=content,
+                    reply=AsyncMock(),
+                    add_reaction=AsyncMock(),
+                )
+                with patch.object(type(bot), "user", new_callable=PropertyMock, return_value=bot_user):
+                    await bot.on_message(msg)
+                msg.reply.assert_awaited_once()
+                self.assertTrue(msg.reply.await_args.args[0].startswith("Gaston, "))
+
+            typing_spy.assert_not_called()
+            answer_service.answer.assert_not_awaited()
+            self.assertEqual(tracker.snapshot()["text"], 0)
+
+            # /preguntar also resolves custom pre-recorded phrases instantly without deferring or consuming quota
+            preguntar_cmd = next(c for c in bot.tree.get_commands() if c.name == "preguntar")
+            interaction = SimpleNamespace(
+                guild_id=None,
+                channel_id=999,
+                user=author,
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            await preguntar_cmd.callback(interaction, "hola")  # type: ignore[arg-type]
+            interaction.response.defer.assert_not_awaited()
+            interaction.response.send_message.assert_awaited_once()
+            self.assertTrue(interaction.response.send_message.await_args.args[0].startswith("Gaston, "))
+            self.assertEqual(tracker.snapshot()["text"], 0)
 
 
 if __name__ == "__main__":

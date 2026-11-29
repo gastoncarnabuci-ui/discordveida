@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
+import * as esbuild from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import {
+  getPacificDateString,
+  readBotStatus,
+} from "../src/web/bot_status_helpers.mjs";
 import {
   parseDiagnosticLogs,
   summarizeDiagnostics,
@@ -52,15 +64,199 @@ test("parseDiagnosticLogs returns empty state for unrecognized text", () => {
   assert.equal(parsed.matched_lines, 0);
 });
 
-test("renderVoiceDiagnosticsPage outputs clean console HTML without alert or open", () => {
+test("readBotStatus computes quotas, Pacific date rollover, connection state, and redacts secrets", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "veida-status-"));
+  try {
+    const fixedNow = new Date("2026-11-29T18:00:00.000Z");
+    const todayLA = getPacificDateString(fixedNow);
+    const quotaFile = path.join(tmpDir, "quota.json");
+    const diagFile = path.join(tmpDir, "diag.json");
+    const lockFile = path.join(tmpDir, "bot.lock");
+
+    await fs.writeFile(
+      quotaFile,
+      JSON.stringify({ date: todayLA, text: 6, tts: 3 }),
+      "utf8",
+    );
+    await fs.writeFile(
+      diagFile,
+      JSON.stringify({
+        updated_at: "2026-11-29T17:59:45Z",
+        decryption_status: {
+          connected: true,
+          listening: true,
+          conn_state: "connected",
+          guild_id: 42,
+          channel_id: 99,
+          session_ready: true,
+          session_can_encrypt: true,
+          dave_protocol_version: 1,
+          session_epoch: 3,
+          connected_user_count: 2,
+          has_secret_key: true,
+          has_ws: true,
+        },
+      }),
+      "utf8",
+    );
+    await fs.writeFile(
+      lockFile,
+      JSON.stringify({ pid: process.pid, token_hash: "deadbeef_secret_hash" }),
+      "utf8",
+    );
+
+    const status = await readBotStatus({
+      rootDir: tmpDir,
+      now: fixedNow,
+      env: {
+        GEMINI_QUOTA_FILE: quotaFile,
+        VOICE_DIAG_FILE: diagFile,
+        BOT_LOCK_PATH: lockFile,
+        GEMINI_MODEL: "gemini-3.1-flash-lite",
+        GEMINI_TTS_MODEL: "gemini-3.8-flash-lite-tts",
+        DAILY_TEXT_LIMIT: "20",
+        DAILY_TTS_LIMIT: "10",
+        GEMINI_TEXT_RPM_LIMIT: "5",
+        GEMINI_TTS_RPM_LIMIT: "5",
+        GEMINI_TEXT_INTERVAL_SECONDS: "35",
+        GEMINI_TTS_INTERVAL_SECONDS: "40",
+        DISCORD_BOT_TOKEN: "super-secret-discord-token",
+        GEMINI_API_KEY: "super-secret-gemini-key",
+        GEMINI_REACTIONS_API_KEY: "",
+      },
+    });
+
+    assert.equal(status.connection.status, "voice_active");
+    assert.equal(status.connection.label, "Voice Connected & Listening");
+    assert.equal(status.connection.processRunning, true);
+    assert.equal(status.dailyQuota.text.used, 6);
+    assert.equal(status.dailyQuota.text.remaining, 14);
+    assert.equal(status.dailyQuota.text.limit, 20);
+    assert.equal(status.dailyQuota.tts.used, 3);
+    assert.equal(status.dailyQuota.tts.remaining, 7);
+    assert.equal(status.dailyQuota.tts.limit, 10);
+    assert.equal(status.rateLimits.textRpmLimit, 5);
+    assert.equal(status.rateLimits.ttsRpmLimit, 5);
+    assert.equal(status.rateLimits.textIntervalSeconds, 35);
+    assert.equal(status.rateLimits.ttsIntervalSeconds, 40);
+    assert.deepEqual(status.credentials, {
+      discordBotToken: true,
+      geminiApiKey: true,
+      geminiReactionsApiKey: false,
+    });
+
+    const serialized = JSON.stringify(status);
+    assert.equal(serialized.includes("super-secret-discord-token"), false);
+    assert.equal(serialized.includes("super-secret-gemini-key"), false);
+    assert.equal(serialized.includes("deadbeef_secret_hash"), false);
+
+    // Stale Pacific date triggers zero-used rollover and missing diag/lock resolves offline
+    await fs.writeFile(
+      quotaFile,
+      JSON.stringify({ date: "2020-01-01", text: 19, tts: 9 }),
+      "utf8",
+    );
+    const rolledOver = await readBotStatus({
+      rootDir: tmpDir,
+      now: fixedNow,
+      env: {
+        GEMINI_QUOTA_FILE: quotaFile,
+        VOICE_DIAG_FILE: path.join(tmpDir, "missing-diag.json"),
+        BOT_LOCK_PATH: path.join(tmpDir, "missing-lock.json"),
+      },
+    });
+    assert.equal(rolledOver.connection.status, "offline");
+    assert.equal(rolledOver.dailyQuota.text.used, 0);
+    assert.equal(rolledOver.dailyQuota.text.remaining, 20);
+    assert.equal(rolledOver.dailyQuota.tts.used, 0);
+    assert.equal(rolledOver.dailyQuota.tts.remaining, 10);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("renderVoiceDiagnosticsPage outputs clean console HTML with Bot Status & Quota mount", () => {
+  const initialBotStatus = {
+    fetchedAt: "2026-11-29T18:00:00.000Z",
+    connection: {
+      status: "offline",
+      label: "Bot Offline",
+      processRunning: false,
+      pid: null,
+      voiceConnected: false,
+      voiceListening: false,
+      connState: "offline",
+      guildId: null,
+      channelId: null,
+      daveReady: false,
+      daveCanEncrypt: false,
+      daveProtocolVersion: null,
+      daveEpoch: null,
+      connectedUsers: 0,
+      hasSecretKey: false,
+      hasWs: false,
+      lastUpdatedAt: null,
+    },
+    dailyQuota: {
+      dateLA: "2026-11-29",
+      timezone: "America/Los_Angeles",
+      quotaFilePresent: false,
+      text: {
+        model: "gemini-3.1-flash-lite",
+        fallbackModel: "gemini-4-hydrogen",
+        used: 0,
+        limit: 20,
+        remaining: 20,
+        utilizationPct: 0,
+      },
+      tts: {
+        model: "gemini-3.8-flash-lite-tts",
+        fallbackModel: "gemini-3.8-flash-tts",
+        voice: "Charon",
+        used: 0,
+        limit: 10,
+        remaining: 10,
+        utilizationPct: 0,
+      },
+    },
+    rateLimits: {
+      textRpmLimit: 5,
+      ttsRpmLimit: 5,
+      textIntervalSeconds: 35,
+      ttsIntervalSeconds: 35,
+      reactionRpmLimit: 10,
+      reactionCooldownSeconds: 8,
+    },
+    envConfig: {
+      textModel: "gemini-3.1-flash-lite",
+      textFallbackModel: "gemini-4-hydrogen",
+      ttsModel: "gemini-3.8-flash-lite-tts",
+      ttsFallbackModel: "gemini-3.8-flash-tts",
+      ttsVoice: "Charon",
+      reactionProvider: "decisions",
+      ttsCacheEnabled: true,
+      voicePriorityPauseReactions: true,
+    },
+    credentials: {
+      discordBotToken: false,
+      geminiApiKey: false,
+      geminiReactionsApiKey: false,
+    },
+  };
+
   const html = renderVoiceDiagnosticsPage({
     commands: [{ name: "/escuchar", description: "Activa escucha <test>" }],
     envStatus: [["DISCORD_BOT_TOKEN", false]],
+    runtimeConfig: [["GEMINI_MODEL", "gemini-3.1-flash-lite"]],
+    initialBotStatus,
   });
   assert.match(html, /V\.E\.I\.D\.A Voice Console/);
+  assert.match(html, /Bot Status &amp; Quota/);
   assert.match(html, /Overview &amp; Decryption/);
   assert.match(html, /Packet Logs/);
+  assert.match(html, /Free-Tier Models &amp; Interval Pacing/);
   assert.match(html, /\/api\/voice-diagnostics/);
+  assert.match(html, /\/assets\/bot_status_dashboard\.js/);
   assert.equal(html.includes("window.alert"), false);
   assert.equal(html.includes("window.open"), false);
 
@@ -69,4 +265,106 @@ test("renderVoiceDiagnosticsPage outputs clean console HTML without alert or ope
   const parsedConfig = JSON.parse(match[1]);
   assert.equal(parsedConfig.commands[0].name, "/escuchar");
   assert.equal(parsedConfig.commands[0].description, "Activa escucha <test>");
+  assert.deepEqual(parsedConfig.runtimeConfig, [["GEMINI_MODEL", "gemini-3.1-flash-lite"]]);
+  assert.equal(parsedConfig.initialBotStatus.dailyQuota.text.remaining, 20);
+});
+
+test("BotStatusDashboard renders real-time connection, rate limits, and remaining daily quotas", async () => {
+  const tmpDir = await fs.mkdtemp(path.resolve("tests/.tmp-ssr-"));
+  try {
+    const outFile = path.join(tmpDir, "BotStatusDashboard.mjs");
+    await esbuild.build({
+      entryPoints: [path.resolve("src/web/BotStatusDashboard.tsx")],
+      outfile: outFile,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      external: ["react"],
+      jsx: "automatic",
+    });
+
+    const mod = await import(pathToFileURL(outFile).href);
+    const BotStatusDashboard = mod.BotStatusDashboard || mod.default;
+    const sampleSnapshot = {
+      fetchedAt: "2026-11-29T18:00:00.000Z",
+      connection: {
+        status: "voice_active",
+        label: "Voice Connected & Listening",
+        processRunning: true,
+        pid: 4242,
+        voiceConnected: true,
+        voiceListening: true,
+        connState: "connected",
+        guildId: 42,
+        channelId: 99,
+        daveReady: true,
+        daveCanEncrypt: true,
+        daveProtocolVersion: 1,
+        daveEpoch: "3",
+        connectedUsers: 2,
+        hasSecretKey: true,
+        hasWs: true,
+        lastUpdatedAt: "2026-11-29T17:59:45Z",
+      },
+      dailyQuota: {
+        dateLA: "2026-11-29",
+        timezone: "America/Los_Angeles",
+        quotaFilePresent: true,
+        text: {
+          model: "gemini-3.1-flash-lite",
+          fallbackModel: "gemini-4-hydrogen",
+          used: 6,
+          limit: 20,
+          remaining: 14,
+          utilizationPct: 30,
+        },
+        tts: {
+          model: "gemini-3.8-flash-lite-tts",
+          fallbackModel: "gemini-3.8-flash-tts",
+          voice: "Charon",
+          used: 3,
+          limit: 10,
+          remaining: 7,
+          utilizationPct: 30,
+        },
+      },
+      rateLimits: {
+        textRpmLimit: 5,
+        ttsRpmLimit: 5,
+        textIntervalSeconds: 35,
+        ttsIntervalSeconds: 35,
+        reactionRpmLimit: 10,
+        reactionCooldownSeconds: 8,
+      },
+      envConfig: {
+        textModel: "gemini-3.1-flash-lite",
+        textFallbackModel: "gemini-4-hydrogen",
+        ttsModel: "gemini-3.8-flash-lite-tts",
+        ttsFallbackModel: "gemini-3.8-flash-tts",
+        ttsVoice: "Charon",
+        reactionProvider: "decisions",
+        ttsCacheEnabled: true,
+        voicePriorityPauseReactions: true,
+      },
+      credentials: {
+        discordBotToken: true,
+        geminiApiKey: true,
+        geminiReactionsApiKey: false,
+      },
+    };
+
+    const markup = renderToStaticMarkup(
+      React.createElement(BotStatusDashboard, { initialData: sampleSnapshot }),
+    );
+    assert.match(markup, /Voice Connected &amp; Listening/);
+    assert.match(markup, /14 \/ 20/);
+    assert.match(markup, /7 \/ 10/);
+    assert.match(markup, /5 \/ 5 RPM/);
+    assert.match(markup, /gemini-3\.1-flash-lite/);
+    assert.match(markup, /gemini-3\.8-flash-lite-tts/);
+    assert.match(markup, /35s/);
+    assert.match(markup, /role="progressbar"/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

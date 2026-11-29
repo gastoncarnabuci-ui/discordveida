@@ -259,6 +259,13 @@ class MessageReactionService:
         provider, _ = self._resolve_provider_and_key()
         return provider
 
+    def shares_api_key_with(self, other_api_key: str | None) -> bool:
+        provider, key = self._resolve_provider_and_key()
+        if provider == "disabled" or not key:
+            return False
+        other = (other_api_key or "").strip()
+        return bool(other and key == other)
+
     def _should_skip_text(self, content: str) -> bool:
         text = content.strip()
         if len(text) < MIN_REACTION_MESSAGE_LENGTH:

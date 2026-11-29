@@ -286,7 +286,8 @@ class VoicePacketDiagnostics:
                 state.dave_passthrough_packets += 1
             else:
                 state.dave_decrypted_packets += 1
-            state.logged_drop_reasons.clear()
+            state.logged_drop_reasons.discard("session_is_none")
+            state.logged_drop_reasons.discard("session_not_ready")
             self._maybe_log_periodic(
                 guild_id,
                 user_id,
@@ -312,12 +313,19 @@ class VoicePacketDiagnostics:
         with self._lock:
             state = self._get_state(guild_id, user_id)
             state.dave_dropped_packets[reason] = state.dave_dropped_packets.get(reason, 0) + 1
+            sporadic_post_ready = (
+                reason == "decrypt_failed"
+                and ready
+                and state.dave_decrypted_packets > 0
+            )
+            log_level = logging.DEBUG if sporadic_post_ready else logging.WARNING
+            level_name = "DEBUG" if sporadic_post_ready else "WARNING"
             first_seen = reason not in state.logged_drop_reasons
             if first_seen:
                 state.logged_drop_reasons.add(reason)
                 state.last_report_at = now
                 self._append_event_locked(
-                    level="WARNING",
+                    level="INFO" if sporadic_post_ready else "WARNING",
                     category="dave_drop",
                     guild_id=guild_id,
                     user_id=user_id,
@@ -347,7 +355,7 @@ class VoicePacketDiagnostics:
                 if now - state.last_report_at >= self._report_interval:
                     state.last_report_at = now
                     self._append_event_locked(
-                        level="WARNING",
+                        level=level_name,
                         category="dave_drop",
                         guild_id=guild_id,
                         user_id=user_id,
@@ -373,8 +381,8 @@ class VoicePacketDiagnostics:
                         ),
                     )
         if summary:
-            logger.warning("TEMP_VOICE_DIAG %s", summary)
-        self._maybe_persist(force=first_seen)
+            logger.log(log_level, "TEMP_VOICE_DIAG %s", summary)
+        self._maybe_persist(force=first_seen and not sporadic_post_ready)
 
     def record_sink_packet(
         self,

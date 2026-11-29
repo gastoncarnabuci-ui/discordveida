@@ -14,8 +14,18 @@ function serializeJsonForScriptTag(value) {
     .replaceAll("&", "\\u0026");
 }
 
-export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {}) {
-  const initialConfig = serializeJsonForScriptTag({ commands, envStatus });
+export function renderVoiceDiagnosticsPage({
+  commands = [],
+  envStatus = [],
+  runtimeConfig = [],
+  initialBotStatus = null,
+} = {}) {
+  const initialConfig = serializeJsonForScriptTag({
+    commands,
+    envStatus,
+    runtimeConfig,
+    initialBotStatus,
+  });
 
   return `<!doctype html>
 <html lang="en">
@@ -582,6 +592,73 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
         margin-bottom: 8px;
       }
 
+      .bot-status-dashboard {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .quota-list {
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .quota-row {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid var(--border-hairline);
+      }
+
+      .quota-row:last-child {
+        padding-bottom: 0;
+        border-bottom: 0;
+      }
+
+      .quota-row-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .quota-model-title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+
+      .quota-numbers {
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+
+      .quota-track {
+        width: 100%;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--bg-subtle);
+        overflow: hidden;
+      }
+
+      .quota-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--nominal);
+        transition: width 180ms ease;
+      }
+
+      .quota-fill[data-state="warning"] {
+        background: var(--warning);
+      }
+
+      .quota-fill[data-state="alert"] {
+        background: var(--alert);
+      }
+
       @media (max-width: 1024px) {
         .kpi-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -639,7 +716,10 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
           <p class="brand-subtitle">DAVE E2EE &amp; Audio Pipeline</p>
         </div>
         <nav class="nav-list" id="sidebar-nav">
-          <button type="button" class="nav-item" data-view="overview" aria-current="page">
+          <button type="button" class="nav-item" data-view="status" aria-current="page">
+            <span>Bot Status &amp; Quota</span>
+          </button>
+          <button type="button" class="nav-item" data-view="overview">
             <span>Overview &amp; Decryption</span>
           </button>
           <button type="button" class="nav-item" data-view="logs">
@@ -681,6 +761,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
     </div>
 
     <script id="bot-config-json" type="application/json">${initialConfig}</script>
+    <script type="module" src="/assets/bot_status_dashboard.js"></script>
     <script type="module">
       import { parseDiagnosticLogs, summarizeDiagnostics } from "/assets/voice_diagnostics_parser.mjs";
 
@@ -688,7 +769,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
       const botConfig = configEl ? JSON.parse(configEl.textContent || "{}") : { commands: [], envStatus: [] };
 
       const state = {
-        activeView: "overview",
+        activeView: "status",
         loading: true,
         error: "",
         sourceLabel: "Awaiting data",
@@ -1163,6 +1244,17 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
           })
           .join("");
 
+        const runtimeRows = (botConfig.runtimeConfig || [])
+          .map(
+            ([key, val]) => \`
+              <tr>
+                <td class="mono-nums"><code>\${esc(key)}</code></td>
+                <td class="mono-nums">\${esc(val)}</td>
+              </tr>
+            \`,
+          )
+          .join("");
+
         return \`
           <section class="panel">
             <div class="section-header">
@@ -1178,6 +1270,23 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
                   </tr>
                 </thead>
                 <tbody>\${commandRows}</tbody>
+              </table>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="section-header">
+              <h3 class="section-title">Free-Tier Models &amp; Interval Pacing</h3>
+              <span class="section-meta">Non-secret environment configuration</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Setting</th>
+                    <th>Active Value</th>
+                  </tr>
+                </thead>
+                <tbody>\${runtimeRows}</tbody>
               </table>
             </div>
           </section>
@@ -1201,6 +1310,26 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
         \`;
       }
 
+      let unmountReactBotStatus = null;
+
+      function ensureBotStatusMounted() {
+        const host = document.getElementById("bot-status-react-root");
+        if (!host) return;
+        if (typeof window.__VEIDA_MOUNT_BOT_STATUS__ === "function") {
+          unmountReactBotStatus = window.__VEIDA_MOUNT_BOT_STATUS__(
+            host,
+            botConfig.initialBotStatus || null,
+          );
+        }
+      }
+
+      function unmountBotStatusIfNeeded() {
+        if (typeof unmountReactBotStatus === "function") {
+          unmountReactBotStatus();
+          unmountReactBotStatus = null;
+        }
+      }
+
       function render() {
         const root = document.getElementById("workspace-root");
         const titleEl = document.getElementById("topbar-view-title");
@@ -1211,6 +1340,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
         if (countEl) countEl.textContent = String((state.payload.events || []).length);
 
         const viewTitles = {
+          status: "Bot Status & Quota",
           overview: "Overview & Decryption",
           logs: "Packet Logs",
           import: "Import Logs",
@@ -1223,6 +1353,16 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
         });
 
         if (!root) return;
+        if (state.activeView === "status") {
+          if (!document.getElementById("bot-status-react-root")) {
+            root.innerHTML = '<div id="bot-status-react-root"></div>';
+          }
+          ensureBotStatusMounted();
+          return;
+        }
+
+        unmountBotStatusIfNeeded();
+
         if (state.loading) {
           root.innerHTML = \`
             <div class="panel">
@@ -1354,15 +1494,25 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
         }
       }
 
+      window.addEventListener("veida:bot-status-ready", () => {
+        if (state.activeView === "status") {
+          ensureBotStatusMounted();
+        }
+      });
+
       document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.activeView = btn.dataset.view;
           render();
         });
       });
-      document.getElementById("btn-refresh")?.addEventListener("click", fetchLiveSnapshot);
+      document.getElementById("btn-refresh")?.addEventListener("click", () => {
+        fetchLiveSnapshot();
+        window.dispatchEvent(new CustomEvent("veida:refresh-status"));
+      });
       document.getElementById("btn-clear-imported")?.addEventListener("click", clearData);
 
+      render();
       fetchLiveSnapshot();
     </script>
   </body>

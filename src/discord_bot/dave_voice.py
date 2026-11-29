@@ -414,6 +414,7 @@ class DavePacketDecoder(PacketDecoder):
     def __init__(self, router: Any, ssrc: int) -> None:
         self._dave_wait_started_at: float | None = None
         self._logged_drop_reason: str | None = None
+        self._has_decrypted_packet = False
         if PacketDecoder is not object:
             super().__init__(router, ssrc)
         else:
@@ -437,21 +438,33 @@ class DavePacketDecoder(PacketDecoder):
             self._dave_drop_warned = False
             self._dave_wait_started_at = None
             self._logged_drop_reason = None
+            self._has_decrypted_packet = False
         return session
 
-    def _drop_dave_warmup_packet(self, packet: Any, *, reason: str) -> Any:
+    def _drop_dave_warmup_packet(
+        self,
+        packet: Any,
+        *,
+        reason: str,
+        session_ready: bool = False,
+    ) -> Any:
         now = time.monotonic()
         if self._dave_wait_started_at is None:
             self._dave_wait_started_at = now
+        sporadic_post_ready = (
+            reason == "decrypt_failed"
+            and session_ready
+            and self._has_decrypted_packet
+        )
         if self._logged_drop_reason != reason:
             self._logged_drop_reason = reason
             log_voice_client_state(
                 self.vc,
                 event=f"decoder_drop:{reason}:member={self._cached_id}",
-                level=logging.WARNING,
+                level=logging.DEBUG if sporadic_post_ready else logging.WARNING,
             )
         elapsed = now - self._dave_wait_started_at
-        if elapsed < DAVE_HANDSHAKE_GRACE_SECONDS:
+        if sporadic_post_ready or elapsed < DAVE_HANDSHAKE_GRACE_SECONDS:
             self._last_seq = packet.sequence
             self._last_ts = packet.timestamp
             return VoiceData(packet, None, pcm=b"")
@@ -491,7 +504,7 @@ class DavePacketDecoder(PacketDecoder):
         is_silence = packet.is_silence()
         payload = getattr(packet, "decrypted_data", None)
 
-        if not is_silence and payload is not None:
+        if not is_silence and payload and bytes(payload) != b"\xf8\xff\xfe":
             if session is None:
                 if dave_version > 0:
                     diag.record_dave_drop(
@@ -533,9 +546,11 @@ class DavePacketDecoder(PacketDecoder):
                             MediaType.audio,
                             bytes(payload),
                         )
+                        self._has_decrypted_packet = True
                         self._dave_drop_warned = False
                         self._dave_wait_started_at = None
-                        self._logged_drop_reason = None
+                        if self._logged_drop_reason != "decrypt_failed":
+                            self._logged_drop_reason = None
                         diag.record_dave_decrypt(
                             guild_id,
                             member.id,
@@ -553,7 +568,9 @@ class DavePacketDecoder(PacketDecoder):
                                 protocol_version=dave_version,
                             )
                             return self._drop_dave_warmup_packet(
-                                packet, reason="decrypt_failed"
+                                packet,
+                                reason="decrypt_failed",
+                                session_ready=is_ready,
                             )
                         diag.record_dave_decrypt(
                             guild_id,
@@ -562,9 +579,11 @@ class DavePacketDecoder(PacketDecoder):
                             passthrough=True,
                         )
                 elif passthrough:
+                    self._has_decrypted_packet = True
                     self._dave_drop_warned = False
                     self._dave_wait_started_at = None
-                    self._logged_drop_reason = None
+                    if self._logged_drop_reason != "decrypt_failed":
+                        self._logged_drop_reason = None
                     diag.record_dave_decrypt(
                         guild_id,
                         member.id,
@@ -581,7 +600,9 @@ class DavePacketDecoder(PacketDecoder):
                         protocol_version=dave_version,
                     )
                     return self._drop_dave_warmup_packet(
-                        packet, reason="session_not_ready"
+                        packet,
+                        reason="session_not_ready",
+                        session_ready=is_ready,
                     )
 
         if not self.sink.wants_opus():

@@ -11,18 +11,28 @@ import re
 import time
 import wave
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any, Deque
 
 from google import genai
 from google.genai import errors, types
 
+from .canned_responses import TtsAudioCache, match_simple_response
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 
 logger = logging.getLogger(__name__)
 
-MODEL = "gemini-4-hydrogen"
-TTS_MODEL = "gemini-3.8-flash-tts"
-TTS_VOICE = "Charon"
+DEFAULT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_FALLBACK_MODEL = "gemini-4-hydrogen"
+DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+DEFAULT_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts"
+DEFAULT_TTS_VOICE = "Charon"
+
+MODEL = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
+TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", DEFAULT_TTS_MODEL).strip() or DEFAULT_TTS_MODEL
+FALLBACK_TTS_MODEL = os.getenv("GEMINI_FALLBACK_TTS_MODEL", DEFAULT_FALLBACK_TTS_MODEL).strip() or DEFAULT_FALLBACK_TTS_MODEL
+TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
 MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY_MESSAGES = 10
 COOLDOWN_SECONDS = 6
@@ -50,9 +60,14 @@ class UserCooldown(Exception):
     """Raised when a user sends questions too quickly."""
 
 
-def gemini_error_reply(status_code: object) -> str:
+def gemini_error_reply(status_code: object, *, model_name: str | None = None) -> str:
     """Return an actionable, non-sensitive response for common Gemini API errors."""
     status = str(status_code or "").upper()
+    if status in {"500", "502", "503", "504", "INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED"}:
+        return (
+            f"Los servidores de Gemini están temporalmente saturados (error {status}). "
+            "No es tu clave ni tu cuota; inténtalo de nuevo en unos segundos."
+        )
     if status in {"429", "RESOURCE_EXHAUSTED"}:
         return (
             "Gemini alcanzó el límite de cuota o solicitudes de la clave configurada. "
@@ -61,7 +76,8 @@ def gemini_error_reply(status_code: object) -> str:
     if status in {"401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"}:
         return "Gemini rechazó la clave o sus permisos. Revisa GEMINI_API_KEY y el acceso a la API."
     if status in {"404", "NOT_FOUND"}:
-        return "Gemini no encontró el modelo o la API solicitada. Verifica el acceso a gemini-4-hydrogen."
+        active_model = model_name or MODEL
+        return f"Gemini no encontró el modelo o la API solicitada. Verifica el acceso a {active_model}."
     return "Gemini no pudo responder. Revisa la clave y los límites de la API e inténtalo de nuevo."
 
 
@@ -102,13 +118,37 @@ def ensure_tts_wav(audio_bytes: bytes, mime_type: str | None) -> bytes:
 
 
 class AnswerService:
-    def __init__(self, quota_tracker: QuotaTracker | None = None) -> None:
+    def __init__(
+        self,
+        quota_tracker: QuotaTracker | None = None,
+        *,
+        tts_cache: TtsAudioCache | None = None,
+        model: str | None = None,
+        fallback_model: str | None = None,
+        tts_model: str | None = None,
+        fallback_tts_model: str | None = None,
+        tts_voice: str | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._client: genai.Client | None = None
         self._histories: dict[tuple[int, int], Deque[dict[str, str]]] = {}
         self._last_request: dict[int, float] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._reply_counts: dict[int, int] = {}
         self._quota = quota_tracker or QuotaTracker()
+        self._tts_cache = tts_cache or TtsAudioCache()
+        self._sleep_fn = sleep_fn
+        self.model = (model or os.getenv("GEMINI_MODEL", "") or MODEL).strip() or DEFAULT_MODEL
+        self.fallback_model = (
+            fallback_model if fallback_model is not None else (os.getenv("GEMINI_FALLBACK_MODEL", "") or FALLBACK_MODEL)
+        ).strip()
+        self.tts_model = (tts_model or os.getenv("GEMINI_TTS_MODEL", "") or TTS_MODEL).strip() or DEFAULT_TTS_MODEL
+        self.fallback_tts_model = (
+            fallback_tts_model
+            if fallback_tts_model is not None
+            else (os.getenv("GEMINI_FALLBACK_TTS_MODEL", "") or FALLBACK_TTS_MODEL)
+        ).strip()
+        self.tts_voice = (tts_voice or os.getenv("GEMINI_TTS_VOICE", "") or TTS_VOICE).strip() or DEFAULT_TTS_VOICE
 
     def has_text_quota(self) -> bool:
         return self._quota.has_quota("text")
@@ -137,6 +177,13 @@ class AnswerService:
             )
         return self._client
 
+    def _fallback_for_model(self, requested_model: object) -> str:
+        if requested_model == self.model:
+            return self.fallback_model
+        if requested_model == self.tts_model:
+            return self.fallback_tts_model
+        return ""
+
     async def _generate_content_with_retry(self, **kwargs: Any) -> Any:
         transient_statuses = {
             "500",
@@ -145,20 +192,43 @@ class AnswerService:
             "504",
             "INTERNAL",
             "UNAVAILABLE",
+            "DEADLINE_EXCEEDED",
         }
+        last_error: errors.APIError | None = None
+        last_status: object = None
         for attempt in range(3):
             try:
                 return await self._get_client().aio.models.generate_content(**kwargs)
             except errors.APIError as error:
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
-                if attempt >= 2 or str(status_code).upper() not in transient_statuses:
+                last_error = error
+                last_status = status_code
+                if str(status_code).upper() not in transient_statuses:
                     raise
+                if attempt >= 2:
+                    break
                 logger.warning(
                     "Gemini temporarily unavailable (status=%s); retry %s/2.",
                     status_code or "unknown",
                     attempt + 1,
                 )
-                await asyncio.sleep(0.75 * (attempt + 1))
+                await self._sleep_fn(0.75 * (attempt + 1))
+
+        requested_model = kwargs.get("model")
+        fallback_model = self._fallback_for_model(requested_model)
+        if fallback_model and fallback_model != requested_model:
+            logger.warning(
+                "Gemini model %s remained unavailable (status=%s); falling back to %s.",
+                requested_model,
+                last_status or "unknown",
+                fallback_model,
+            )
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs["model"] = fallback_model
+            return await self._get_client().aio.models.generate_content(**fallback_kwargs)
+
+        if last_error is not None:
+            raise last_error
         raise RuntimeError("Gemini request retries were exhausted.")
 
     async def answer(
@@ -188,6 +258,13 @@ class AnswerService:
             history = self._histories.setdefault(
                 history_key, deque(maxlen=MAX_HISTORY_MESSAGES)
             )
+            canned = match_simple_response(question)
+            if canned is not None:
+                history.append({"role": "user", "content": question})
+                history.append({"role": "assistant", "content": canned})
+                self._reply_counts[user_id] = reply_number
+                return canned
+
             contents = [
                 types.Content(
                     role="model" if message["role"] == "assistant" else "user",
@@ -205,7 +282,7 @@ class AnswerService:
             )
 
             try:
-                self._quota.reserve_text()
+                await self._quota.wait_and_reserve_text(sleep_fn=self._sleep_fn)
             except DailyQuotaExceeded as error:
                 logger.warning("Gemini text daily quota reached (%s/%s).", error.used, error.limit)
                 return (
@@ -221,7 +298,7 @@ class AnswerService:
 
             try:
                 response = await self._generate_content_with_retry(
-                    model=MODEL,
+                    model=self.model,
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=self._system_instruction(reply_number),
@@ -229,20 +306,24 @@ class AnswerService:
                     ),
                 )
             except errors.APIError as error:
+                self._quota.release_text()
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
                 logger.warning(
                     "Gemini API request failed (status=%s): %s",
                     status_code or "unknown",
                     error,
                 )
-                return gemini_error_reply(status_code)
+                return gemini_error_reply(status_code, model_name=self.model)
             except TimeoutError:
+                self._quota.release_text()
                 logger.warning("Gemini API request timed out.")
                 return "Gemini tardó demasiado en responder. Inténtalo otra vez en un momento."
             except RuntimeError as error:
+                self._quota.release_text()
                 logger.error("The Gemini API key is not configured or failed: %s", error)
                 return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
             except Exception as error:
+                self._quota.release_text()
                 logger.exception(
                     "Gemini request failed (%s): %s",
                     type(error).__name__,
@@ -252,6 +333,7 @@ class AnswerService:
 
             answer = response.text
             if not answer or not answer.strip():
+                self._quota.release_text()
                 return "No logré producir una respuesta útil. Una pausa dramática, aparentemente."
 
             answer = answer.strip()
@@ -269,8 +351,25 @@ class AnswerService:
         user_name: str | None = None,
     ) -> str:
         """Understand one short voice utterance and answer it in one Gemini call."""
+        text, _ = await self.answer_audio_result(
+            user_id=user_id,
+            channel_id=channel_id,
+            audio_wav=audio_wav,
+            user_name=user_name,
+        )
+        return text
+
+    async def answer_audio_result(
+        self,
+        user_id: int,
+        channel_id: int,
+        audio_wav: bytes,
+        *,
+        user_name: str | None = None,
+    ) -> tuple[str, bool]:
+        """Understand one short voice utterance and return `(text, ok)`."""
         if not audio_wav:
-            return ""
+            return "", True
 
         lock = self._user_locks.setdefault(user_id, asyncio.Lock())
         async with lock:
@@ -310,23 +409,25 @@ class AnswerService:
             )
 
             try:
-                self._quota.reserve_text()
+                await self._quota.wait_and_reserve_text(sleep_fn=self._sleep_fn)
             except DailyQuotaExceeded as error:
                 logger.warning("Gemini voice/text daily quota reached (%s/%s).", error.used, error.limit)
                 return (
                     f"Se alcanzó el límite diario de texto de Gemini ({error.used}/{error.limit}). "
-                    "Se reinicia a la medianoche de America/Los_Angeles."
+                    "Se reinicia a la medianoche de America/Los_Angeles.",
+                    False,
                 )
             except GlobalRateLimitExceeded as error:
                 logger.warning("Gemini global RPM limit reached (%s/min).", error.limit)
                 return (
                     f"Se alcanzó el límite global de solicitudes por minuto ({error.limit}/min). "
-                    "Espera un momento e inténtalo de nuevo."
+                    "Espera un momento e inténtalo de nuevo.",
+                    False,
                 )
 
             try:
                 response = await self._generate_content_with_retry(
-                    model=MODEL,
+                    model=self.model,
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=self._system_instruction(reply_number),
@@ -336,26 +437,30 @@ class AnswerService:
                     ),
                 )
             except errors.APIError as error:
+                self._quota.release_text()
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
                 logger.warning(
                     "Gemini voice request failed (status=%s): %s",
                     status_code or "unknown",
                     error,
                 )
-                return gemini_error_reply(status_code)
+                return gemini_error_reply(status_code, model_name=self.model), False
             except TimeoutError:
+                self._quota.release_text()
                 logger.warning("Gemini voice request timed out.")
-                return "Gemini tardó demasiado en entender el audio. Inténtalo otra vez."
+                return "Gemini tardó demasiado en entender el audio. Inténtalo otra vez.", False
             except RuntimeError as error:
+                self._quota.release_text()
                 logger.error("The Gemini API key is not configured or failed: %s", error)
-                return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
+                return "Falta configurar la clave de Gemini. Avísale a quien administra este bot.", False
             except Exception as error:
+                self._quota.release_text()
                 logger.exception(
                     "Gemini voice request failed (%s): %s",
                     type(error).__name__,
                     error,
                 )
-                return "No pude entender el audio. Inténtalo otra vez en un momento."
+                return "No pude entender el audio. Inténtalo otra vez en un momento.", False
 
             raw_text = (response.text or "").strip()
             if raw_text.startswith("```"):
@@ -363,81 +468,96 @@ class AnswerService:
             try:
                 parsed = json.loads(raw_text or "{}")
             except (json.JSONDecodeError, TypeError):
+                self._quota.release_text()
                 logger.warning("Gemini returned an invalid voice response: %r", raw_text[:200])
                 self._last_request[user_id] = time.monotonic()
-                return "No pude entender el audio. Prueba con una frase más corta."
+                return "No pude entender el audio. Prueba con una frase más corta.", False
 
             transcript = str(parsed.get("transcript", "")).strip()
             answer = str(parsed.get("answer", "")).strip()
             if not transcript:
                 logger.info("Gemini heard no intelligible speech in voice utterance for user %s.", user_id)
-                return ""
+                return "", True
             self._last_request[user_id] = time.monotonic()
+            canned_voice = match_simple_response(transcript)
+            if canned_voice is not None:
+                answer = canned_voice
             if not answer:
-                return "No entendí bien la pregunta. ¿Puedes repetirla?"
+                return "No entendí bien la pregunta. ¿Puedes repetirla?", True
 
             history.append({"role": "user", "content": f"[Voz] {transcript}"})
             history.append({"role": "assistant", "content": answer})
             self._reply_counts[user_id] = reply_number
-            return answer
+            return answer, True
 
     async def synthesize_speech(self, text: str) -> bytes:
-        """Generate a WAV narration for a Discord voice channel."""
+        """Generate a WAV narration for a Discord voice channel (using cached audio when available)."""
         text = text.strip()
         if not text:
             return b""
 
-        self._quota.reserve_tts()
-        response = await self._generate_content_with_retry(
-            model=TTS_MODEL,
-            contents=[
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": text[:1800],
-                            "speech_metadata": {
-                                "style": (
-                                    "Calm, deep, composed masculine synthetic voice with "
-                                    "clear Spanish articulation and dry, subtle theatrical "
-                                    "expressiveness. Read verbatim; do not imitate any "
-                                    "named character or real person."
-                                )
-                            },
-                        }
-                    ],
-                }
-            ],
-            config={
-                "response_modalities": ["AUDIO"],
-                "speech_config": {"voice_config": {"voice": TTS_VOICE}},
-            },
-        )
-        candidates = getattr(response, "candidates", None) or []
-        content = getattr(candidates[0], "content", None) if candidates else None
-        parts = getattr(content, "parts", None) or []
-        inline_data = next(
-            (
-                getattr(part, "inline_data", None)
-                for part in parts
-                if getattr(getattr(part, "inline_data", None), "data", None)
-            ),
-            None,
-        )
-        audio_data = getattr(inline_data, "data", None) if inline_data is not None else None
-        mime_type = getattr(inline_data, "mime_type", None) if inline_data is not None else None
-        if not audio_data:
-            raise RuntimeError("Gemini returned no audio data.")
-        if isinstance(audio_data, str):
-            try:
-                audio_bytes = base64.b64decode(audio_data, validate=True)
-            except (binascii.Error, ValueError) as error:
-                raise RuntimeError(
-                    "Gemini returned audio in an unsupported encoding."
-                ) from error
-        else:
-            audio_bytes = bytes(audio_data)
-        return ensure_tts_wav(audio_bytes, mime_type)
+        cached_wav = self._tts_cache.get(self.tts_model, self.tts_voice, text)
+        if cached_wav is not None:
+            logger.info("Using pre-recorded cached TTS WAV (%d chars).", len(text))
+            return cached_wav
+
+        await self._quota.wait_and_reserve_tts(sleep_fn=self._sleep_fn)
+        try:
+            response = await self._generate_content_with_retry(
+                model=self.tts_model,
+                contents=[
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": text[:1800],
+                                "speech_metadata": {
+                                    "style": (
+                                        "Calm, deep, composed masculine synthetic voice with "
+                                        "clear Spanish articulation and dry, subtle theatrical "
+                                        "expressiveness. Read verbatim; do not imitate any "
+                                        "named character or real person."
+                                    )
+                                },
+                            }
+                        ],
+                    }
+                ],
+                config={
+                    "response_modalities": ["AUDIO"],
+                    "speech_config": {"voice_config": {"voice": self.tts_voice}},
+                },
+            )
+            candidates = getattr(response, "candidates", None) or []
+            content = getattr(candidates[0], "content", None) if candidates else None
+            parts = getattr(content, "parts", None) or []
+            inline_data = next(
+                (
+                    getattr(part, "inline_data", None)
+                    for part in parts
+                    if getattr(getattr(part, "inline_data", None), "data", None)
+                ),
+                None,
+            )
+            audio_data = getattr(inline_data, "data", None) if inline_data is not None else None
+            mime_type = getattr(inline_data, "mime_type", None) if inline_data is not None else None
+            if not audio_data:
+                raise RuntimeError("Gemini returned no audio data.")
+            if isinstance(audio_data, str):
+                try:
+                    audio_bytes = base64.b64decode(audio_data, validate=True)
+                except (binascii.Error, ValueError) as error:
+                    raise RuntimeError(
+                        "Gemini returned audio in an unsupported encoding."
+                    ) from error
+            else:
+                audio_bytes = bytes(audio_data)
+            wav_bytes = ensure_tts_wav(audio_bytes, mime_type)
+            self._tts_cache.put(self.tts_model, self.tts_voice, text, wav_bytes)
+            return wav_bytes
+        except Exception:
+            self._quota.release_tts()
+            raise
 
     async def close(self) -> None:
         if self._client is not None:

@@ -3,12 +3,14 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readBotStatus } from "./src/web/bot_status_helpers.mjs";
 import { renderVoiceDiagnosticsPage } from "./src/web/voice_diagnostics_ui.mjs";
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PARSER_ASSET_PATH = path.join(ROOT_DIR, "src", "web", "voice_diagnostics_parser.mjs");
+const BOT_STATUS_BUNDLE_PATH = path.join(ROOT_DIR, "public", "assets", "bot_status_dashboard.js");
 
 const BOT_COMMANDS = [
   { name: "/preguntar", description: "Consulta a Gemini (y habla si está en voz)" },
@@ -66,6 +68,26 @@ function getEnvStatus() {
   ];
 }
 
+function getRuntimeConfig() {
+  return [
+    ["GEMINI_MODEL", process.env.GEMINI_MODEL || "gemini-3.1-flash-lite"],
+    ["GEMINI_TTS_MODEL", process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts"],
+    ["GEMINI_TTS_VOICE", process.env.GEMINI_TTS_VOICE || "Charon"],
+    [
+      "GEMINI_TEXT_INTERVAL_SECONDS",
+      process.env.GEMINI_TEXT_INTERVAL_SECONDS || process.env.GEMINI_MIN_INTERVAL_SECONDS || "35",
+    ],
+    [
+      "GEMINI_TTS_INTERVAL_SECONDS",
+      process.env.GEMINI_TTS_INTERVAL_SECONDS || process.env.GEMINI_MIN_INTERVAL_SECONDS || "35",
+    ],
+    ["GEMINI_TEXT_RPM_LIMIT", process.env.GEMINI_TEXT_RPM_LIMIT || process.env.GEMINI_RPM_LIMIT || "5"],
+    ["GEMINI_TTS_RPM_LIMIT", process.env.GEMINI_TTS_RPM_LIMIT || process.env.GEMINI_RPM_LIMIT || "5"],
+    ["TTS_CACHE_ENABLED", process.env.TTS_CACHE_ENABLED || "1"],
+    ["VOICE_PRIORITY_PAUSE_REACTIONS", process.env.VOICE_PRIORITY_PAUSE_REACTIONS || "1"],
+  ];
+}
+
 const server = http.createServer(async (req, res) => {
   const url = (req.url || "/").split("?")[0];
 
@@ -77,11 +99,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url === "/") {
+      const initialBotStatus = await readBotStatus({ rootDir: ROOT_DIR });
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(
         renderVoiceDiagnosticsPage({
           commands: BOT_COMMANDS,
           envStatus: getEnvStatus(),
+          runtimeConfig: getRuntimeConfig(),
+          initialBotStatus,
         }),
       );
       return;
@@ -91,6 +116,20 @@ const server = http.createServer(async (req, res) => {
       const source = await fs.readFile(PARSER_ASSET_PATH, "utf8");
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(source);
+      return;
+    }
+
+    if (req.method === "GET" && url === "/assets/bot_status_dashboard.js") {
+      const bundle = await fs.readFile(BOT_STATUS_BUNDLE_PATH, "utf8");
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(bundle);
+      return;
+    }
+
+    if (req.method === "GET" && url === "/api/bot-status") {
+      const payload = await readBotStatus({ rootDir: ROOT_DIR });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(payload));
       return;
     }
 

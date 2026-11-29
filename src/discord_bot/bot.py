@@ -12,6 +12,7 @@ from discord.ext import commands, voice_recv
 from discord.http import Route
 
 from .ai import AnswerService, UserCooldown
+from .canned_responses import PreRecordedResponseManager
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .reactions import MessageReactionService
@@ -24,6 +25,7 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logging.getLogger("google_genai.models").setLevel(logging.WARNING)
 logger = logging.getLogger("discord_answers_bot")
 
 MAX_REPLY_LENGTH = 1900
@@ -177,6 +179,7 @@ def build_bot(
     voice_leave_grace_seconds: float = VOICE_LEAVE_GRACE_SECONDS,
     answer_service: AnswerService | None = None,
     reaction_service: MessageReactionService | None = None,
+    prerecorded_responses: PreRecordedResponseManager | None = None,
 ) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
@@ -184,6 +187,7 @@ def build_bot(
     intents.voice_states = True
     answer_service = answer_service or AnswerService()
     reaction_service = reaction_service or MessageReactionService()
+    prerecorded_responses = prerecorded_responses or PreRecordedResponseManager()
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
     voice_sinks: dict[int, VoiceConversationSink] = {}
@@ -360,13 +364,22 @@ def build_bot(
         if speaker is None:
             speaker = bot.get_user(user_id)
         user_name = resolve_user_name(speaker)
+        answer_ok = True
         try:
-            answer = await answer_service.answer_audio(
-                user_id=user_id,
-                channel_id=guild_id,
-                audio_wav=audio_wav,
-                user_name=user_name,
-            )
+            if hasattr(answer_service, "answer_audio_result"):
+                answer, answer_ok = await answer_service.answer_audio_result(
+                    user_id=user_id,
+                    channel_id=guild_id,
+                    audio_wav=audio_wav,
+                    user_name=user_name,
+                )
+            else:
+                answer = await answer_service.answer_audio(
+                    user_id=user_id,
+                    channel_id=guild_id,
+                    audio_wav=audio_wav,
+                    user_name=user_name,
+                )
         except UserCooldown:
             diag.record_utterance_stage(guild_id, user_id, "user_cooldown_ignored")
             logger.info("Ignored a voice question during the per-user cooldown.")
@@ -379,6 +392,23 @@ def build_bot(
         fallback_channel = listening_channels.get(guild_id)
         if fallback_channel is None and guild is not None:
             fallback_channel = _announcement_channel(guild)
+        if not answer_ok:
+            diag.record_utterance_stage(
+                guild_id,
+                user_id,
+                "ai_error_text_fallback",
+                detail=f"answer_chars={len(addressed_answer)}",
+                level=logging.WARNING,
+            )
+            if fallback_channel is not None and callable(getattr(fallback_channel, "send", None)):
+                try:
+                    await fallback_channel.send(
+                        format_reply(addressed_answer),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception as error:
+                    logger.warning("Could not send voice AI error fallback: %s", error)
+            return
         queued = await speak_if_connected(
             guild_id,
             addressed_answer,
@@ -421,9 +451,19 @@ def build_bot(
     )
     @app_commands.describe(pregunta="Tu pregunta (máximo 1500 caracteres)")
     async def preguntar(interaction: discord.Interaction, pregunta: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        prerecorded = prerecorded_responses.match(pregunta)
+        if prerecorded is not None:
+            addressed_answer = format_user_reply(user_name, prerecorded)
+            await interaction.response.send_message(
+                format_reply(addressed_answer),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await speak_if_connected(interaction.guild_id, addressed_answer)
+            return
+
         await interaction.response.defer(thinking=True)
         channel_id = interaction.channel_id or interaction.user.id
-        user_name = resolve_user_name(interaction.user)
         try:
             answer = await answer_service.answer(
                 user_id=interaction.user.id,
@@ -858,12 +898,34 @@ def build_bot(
                     _disconnect_if_no_owners(member.guild, before.channel.id)
                 )
 
+    def _voice_priority_pauses_reactions() -> bool:
+        if os.getenv("VOICE_PRIORITY_PAUSE_REACTIONS", "1").strip().casefold() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            return False
+        if not reaction_service.shares_api_key_with(os.getenv("GEMINI_API_KEY")):
+            return False
+        if voice_sinks:
+            return True
+        return any(
+            getattr(guild, "voice_client", None) is not None
+            and getattr(guild.voice_client, "is_connected", lambda: False)()
+            for guild in getattr(bot, "guilds", ())
+        )
+
     @bot.event
     async def on_message(message: discord.Message) -> None:
         if message.author.bot or bot.user is None:
             return
 
-        if reaction_service.is_configured() and callable(getattr(message, "add_reaction", None)):
+        if (
+            reaction_service.is_configured()
+            and callable(getattr(message, "add_reaction", None))
+            and not _voice_priority_pauses_reactions()
+        ):
             task = asyncio.create_task(_maybe_react_to_message(message))
             reaction_tasks.add(task)
             task.add_done_callback(reaction_tasks.discard)
@@ -903,6 +965,22 @@ def build_bot(
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            return
+
+        prerecorded = prerecorded_responses.match(question)
+        if prerecorded is not None:
+            addressed_answer = format_user_reply(user_name, prerecorded)
+            await message.reply(
+                format_reply(addressed_answer),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if message.guild is not None:
+                await speak_if_connected(
+                    message.guild.id,
+                    addressed_answer,
+                    fallback_channel=message.channel,
+                )
             return
 
         async with message.channel.typing():

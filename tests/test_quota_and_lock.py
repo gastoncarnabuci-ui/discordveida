@@ -117,6 +117,25 @@ class QuotaAndLockTests(unittest.TestCase):
             mono += 61.0
             tracker.reserve_text()
 
+    def test_release_refunds_daily_quota_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            quota_path = Path(tmp_dir) / "gemini_quota.json"
+            tracker = QuotaTracker(
+                quota_file=quota_path,
+                text_limit=5,
+                tts_limit=2,
+                rpm_limit=10,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+            )
+            tracker.reserve_text()
+            tracker.reserve_tts()
+            tracker.release_text()
+            tracker.release_text()  # Never goes below 0
+            tracker.release_tts()
+            snap = tracker.snapshot()
+            self.assertEqual(snap["text"], 0)
+            self.assertEqual(snap["tts"], 0)
+
     def test_instance_lock_blocks_live_duplicate_and_replaces_orphan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             lock_path = Path(tmp_dir) / "discord_bot.lock"
@@ -153,6 +172,52 @@ class QuotaAndLockTests(unittest.TestCase):
             )
             lock.release()
             self.assertFalse(lock_path.exists())
+
+    def test_separate_per_model_rpm_and_async_free_tier_interval_pacing(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            quota_path = Path(tmp_dir) / "gemini_quota.json"
+            mono = 100.0
+            tracker = QuotaTracker(
+                quota_file=quota_path,
+                text_limit=20,
+                tts_limit=20,
+                text_rpm_limit=5,
+                tts_rpm_limit=5,
+                text_interval_seconds=35.0,
+                tts_interval_seconds=45.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+                monotonic_fn=lambda: mono,
+            )
+
+            # Separate buckets: filling 5 text RPM slots does not block TTS RPM
+            for _ in range(5):
+                tracker.reserve_text()
+            with self.assertRaises(GlobalRateLimitExceeded):
+                tracker.reserve_text()
+            tracker.reserve_tts()
+
+            snap = tracker.snapshot()
+            self.assertEqual(snap["text_rpm_limit"], 5)
+            self.assertEqual(snap["tts_rpm_limit"], 5)
+            self.assertEqual(snap["text_interval_seconds"], 35.0)
+            self.assertEqual(snap["tts_interval_seconds"], 45.0)
+
+            # Async wait_and_reserve advances past interval + 60s window cleanly
+            sleeps: list[float] = []
+
+            async def fake_sleep(seconds: float) -> None:
+                nonlocal mono
+                sleeps.append(seconds)
+                mono += seconds
+
+            waited_text = asyncio.run(tracker.wait_and_reserve_text(sleep_fn=fake_sleep))
+            self.assertGreaterEqual(waited_text, 60.0)
+            waited_tts = asyncio.run(tracker.wait_and_reserve_tts(sleep_fn=fake_sleep))
+            self.assertEqual(waited_tts, 0.0)
+            waited_tts_second = asyncio.run(tracker.wait_and_reserve_tts(sleep_fn=fake_sleep))
+            self.assertAlmostEqual(waited_tts_second, 45.0, places=2)
 
 
 if __name__ == "__main__":
