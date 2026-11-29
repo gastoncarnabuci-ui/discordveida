@@ -903,6 +903,63 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_enqueue.await_args.args[0], guild.id)
         self.assertIn("Hola", mock_enqueue.await_args.args[1])
 
+    async def test_tts_uses_masculine_voice_and_style(self) -> None:
+        self.assertEqual(TTS_VOICE, "Charon")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+            await service.synthesize_speech("Hola mundo.")
+            speech_call = fake.aio.models.calls[0]
+            style = speech_call["contents"][0]["parts"][0]["speech_metadata"]["style"]  # type: ignore[index]
+            self.assertIn("masculine", style.lower())
+            self.assertNotIn("anime", style.lower())
+            await service.close()
+
+    async def test_raw_packet_window_hook_logs_packet_counts_and_dave_drops(self) -> None:
+        from discord_bot.voice_packet_diag import VoicePacketDiagnostics
+
+        self.assertEqual(voice_input.RAW_PACKET_DIAG_WINDOW_SECONDS, 30.0)
+        diag = VoicePacketDiagnostics(report_interval_seconds=60.0)
+        member = SimpleNamespace(id=321, bot=False)
+        voice_client = SimpleNamespace(is_playing=lambda: False)
+        guild = SimpleNamespace(
+            voice_client=voice_client,
+            get_member=lambda uid: member if uid == member.id else None,
+        )
+        bot = SimpleNamespace(get_guild=lambda gid: guild)
+
+        async def handle(user_id: int, wav: bytes) -> None:
+            return None
+
+        sink = VoiceConversationSink(
+            bot,
+            42,
+            handle,
+            diagnostics=diag,
+            raw_packet_window_seconds=0.04,
+        )
+        with self.assertLogs("discord_bot.voice_input", level="INFO") as captured:
+            sink.write(
+                member,
+                SimpleNamespace(
+                    pcm=b"\x01\x02\x03\x04" * 20,
+                    packet=SimpleNamespace(decrypted_data=b"opus-frame"),
+                ),
+            )
+            await asyncio.sleep(0.06)
+            # Second window with 0 sink packets but a DAVE drop before sink
+            diag.record_dave_drop(42, member.id, "session_is_none", session_is_none=True, ready=False, protocol_version=1)
+            await asyncio.sleep(0.06)
+
+        sink.cleanup()
+        await asyncio.sleep(0)
+        joined = "\n".join(captured.output)
+        self.assertIn("TEMP_RAW_PACKET_WINDOW", joined)
+        self.assertIn("sink_packets=1 sink_pcm_bytes=80 raw_decrypted_payload_bytes=10", joined)
+        self.assertIn("verdict=stream_reached_sink", joined)
+        self.assertIn("verdict=dropped_before_sink_by_dave", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

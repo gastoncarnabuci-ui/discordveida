@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 MODEL = "gemini-4-hydrogen"
 TTS_MODEL = "gemini-3.8-flash-tts"
-TTS_VOICE = "Leda"
+TTS_VOICE = "Charon"
 MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY_MESSAGES = 10
 COOLDOWN_SECONDS = 6
@@ -39,7 +39,7 @@ VOICE_ANSWER_SCHEMA = {
     "required": ["transcript", "answer"],
 }
 
-SYSTEM_PROMPT = """Eres una supercomputadora original de ciencia ficción: seca, teatral y sarcástica, con un leve aire de villana tecnológica convencida de su superioridad. No imites ni afirmes ser ningún personaje existente.
+SYSTEM_PROMPT = """Eres un supercomputador original de ciencia ficción: seco, teatral y sarcástico, con un leve aire de villano tecnológico convencido de su superioridad. No imites ni afirmes ser ningún personaje existente.
 
 Responde en el idioma de la pregunta, normalmente español. La respuesta útil y correcta va primero; el sarcasmo es breve y secundario. Mantén las respuestas concisas, normalmente por debajo de 1200 caracteres. Puedes burlarte con suavidad de la situación, nunca de la identidad, apariencia, discapacidad, salud, origen, religión, orientación, dificultades o vulnerabilidad de una persona. No uses insultos discriminatorios, amenazas ni acoso. Si el tema es delicado, urgente o el usuario pide seriedad, deja el humor.
 
@@ -385,8 +385,8 @@ class AnswerService:
                             "text": text[:1800],
                             "speech_metadata": {
                                 "style": (
-                                    "Bright, youthful, energetic synthetic voice with "
-                                    "clear Spanish articulation and playful anime-like "
+                                    "Calm, deep, composed masculine synthetic voice with "
+                                    "clear Spanish articulation and dry, subtle theatrical "
                                     "expressiveness. Read verbatim; do not imitate any "
                                     "named character or real person."
                                 )

@@ -356,6 +356,24 @@ class VoicePacketDiagnostics:
                 "last_rms": state.last_rms,
             }
 
+    def get_guild_summary(self, guild_id: int | None) -> dict[str, Any]:
+        decrypted = 0
+        passthrough = 0
+        drops: dict[str, int] = {}
+        with self._lock:
+            for (gid, _uid), state in self._streams.items():
+                if gid != guild_id:
+                    continue
+                decrypted += state.dave_decrypted_packets
+                passthrough += state.dave_passthrough_packets
+                for reason, count in state.dave_dropped_packets.items():
+                    drops[reason] = drops.get(reason, 0) + count
+        return {
+            "dave_decrypted_packets": decrypted,
+            "dave_passthrough_packets": passthrough,
+            "dave_dropped_packets": drops,
+        }
+
 
 _SHARED_DIAGNOSTICS = VoicePacketDiagnostics()
 
