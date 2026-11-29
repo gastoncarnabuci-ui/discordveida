@@ -16,6 +16,7 @@ from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
+from .voice_packet_diag import get_voice_packet_diagnostics
 from .voice_state_monitor import log_voice_client_state, start_voice_client_monitor
 
 logging.basicConfig(
@@ -288,6 +289,7 @@ def build_bot(
         return False
 
     async def handle_voice_utterance(guild_id: int, user_id: int, audio_wav: bytes) -> None:
+        diag = get_voice_packet_diagnostics()
         try:
             answer = await answer_service.answer_audio(
                 user_id=user_id,
@@ -295,17 +297,40 @@ def build_bot(
                 audio_wav=audio_wav,
             )
         except UserCooldown:
+            diag.record_utterance_stage(guild_id, user_id, "user_cooldown_ignored")
             logger.info("Ignored a voice question during the per-user cooldown.")
             return
-        if answer:
-            guild = bot.get_guild(guild_id)
-            fallback_channel = listening_channels.get(guild_id)
-            if fallback_channel is None and guild is not None:
-                fallback_channel = _announcement_channel(guild)
-            await speak_if_connected(
+        if not answer:
+            diag.record_utterance_stage(guild_id, user_id, "ai_returned_empty")
+            logger.info("Voice utterance produced no answer to speak (user=%s).", user_id)
+            return
+        guild = bot.get_guild(guild_id)
+        fallback_channel = listening_channels.get(guild_id)
+        if fallback_channel is None and guild is not None:
+            fallback_channel = _announcement_channel(guild)
+        queued = await speak_if_connected(
+            guild_id,
+            answer,
+            fallback_channel=fallback_channel,
+        )
+        if queued:
+            diag.record_utterance_stage(
                 guild_id,
-                answer,
-                fallback_channel=fallback_channel,
+                user_id,
+                "queued_for_tts",
+                detail=f"answer_chars={len(answer)}",
+            )
+        else:
+            diag.record_utterance_stage(
+                guild_id,
+                user_id,
+                "tts_queue_rejected",
+                detail=f"answer_chars={len(answer)}",
+                level=logging.WARNING,
+            )
+            logger.warning(
+                "Voice answer was not queued for playback in guild %s.",
+                guild_id,
             )
 
     @bot.event
@@ -501,9 +526,23 @@ def build_bot(
             member.voice.channel,
             interaction.channel,
         )
-        await interaction.followup.send(
+        greeting_queued = False
+        if answer_service.has_tts_quota():
+            greeting_queued = await speak_if_connected(
+                guild.id,
+                "Hola. Ya te escucho.",
+                fallback_channel=listening_channels[guild.id],
+            )
+        followup_message = (
             "Escucha activada. Habla con naturalidad; responderé en voz. "
-            "Usa `/callar` para detenerla.",
+            "Usa `/callar` para detener la escucha."
+        )
+        if not answer_service.has_tts_quota():
+            followup_message += " Aviso: se agotó la cuota diaria de voz TTS por hoy."
+        elif not greeting_queued:
+            followup_message += " No pude encolar el saludo de voz inicial."
+        await interaction.followup.send(
+            followup_message,
             ephemeral=True,
         )
 
@@ -631,6 +670,7 @@ def build_bot(
         queued = await speak_if_connected(
             guild.id,
             "Prueba de audio. Si puedes escucharme, la salida de voz funciona.",
+            fallback_channel=interaction.channel or _announcement_channel(guild),
         )
         await interaction.followup.send(
             (

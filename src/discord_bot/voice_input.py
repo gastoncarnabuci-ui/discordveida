@@ -11,13 +11,15 @@ from collections.abc import Awaitable, Callable
 import discord
 from discord.ext import commands, voice_recv
 
+from .voice_packet_diag import VoicePacketDiagnostics, get_voice_packet_diagnostics
+
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 48_000
 CHANNELS = 2
 SAMPLE_WIDTH = 2
 SILENCE_WINDOW_SECONDS = 0.8
-MIN_UTTERANCE_SECONDS = 1.5
+MIN_UTTERANCE_SECONDS = 0.5
 MAX_UTTERANCE_SECONDS = 10
 MAX_VOICE_REQUESTS_PER_MINUTE = 3
 VOICE_REQUEST_WINDOW_SECONDS = 60
@@ -51,11 +53,14 @@ class VoiceConversationSink(voice_recv.AudioSink):
         bot: commands.Bot,
         guild_id: int,
         on_utterance: UtteranceHandler,
+        *,
+        diagnostics: VoicePacketDiagnostics | None = None,
     ) -> None:
         super().__init__()
         self._bot = bot
         self._guild_id = guild_id
         self._on_utterance = on_utterance
+        self._diagnostics = diagnostics or get_voice_packet_diagnostics()
         self._loop = asyncio.get_running_loop()
         self._buffers: dict[int, bytearray] = {}
         self._flush_tasks: dict[int, asyncio.Task[None]] = {}
@@ -66,9 +71,14 @@ class VoiceConversationSink(voice_recv.AudioSink):
         return False
 
     def write(self, user: discord.Member | discord.User | None, data: object) -> None:
-        if user is None or user.bot:
-            return
         pcm = getattr(data, "pcm", None)
+        if user is None:
+            if pcm:
+                self._diagnostics.record_sink_packet(self._guild_id, None, pcm)
+            return
+        if user.bot:
+            return
+        self._diagnostics.record_sink_packet(self._guild_id, user.id, pcm)
         if not pcm:
             return
         try:
@@ -85,6 +95,7 @@ class VoiceConversationSink(voice_recv.AudioSink):
         if voice_client is None:
             return
         if voice_client.is_playing():
+            self._diagnostics.record_sink_barge_in_drop(self._guild_id, user_id)
             self._discard_buffer(user_id)
             return
 
@@ -127,7 +138,24 @@ class VoiceConversationSink(voice_recv.AudioSink):
                 task.cancel()
 
         pcm = bytes(self._buffers.pop(user_id, b""))
-        if len(pcm) < MIN_UTTERANCE_BYTES or self._closed:
+        if self._closed:
+            return
+        if len(pcm) < MIN_UTTERANCE_BYTES:
+            if pcm:
+                self._diagnostics.record_utterance_stage(
+                    self._guild_id,
+                    user_id,
+                    "short_buffer_discarded",
+                    pcm=pcm,
+                    detail=f"min_bytes={MIN_UTTERANCE_BYTES}",
+                    level=logging.DEBUG,
+                )
+                logger.debug(
+                    "Discarded short voice buffer for user %s (%d bytes < %d).",
+                    user_id,
+                    len(pcm),
+                    MIN_UTTERANCE_BYTES,
+                )
             return
 
         task = asyncio.create_task(self._process_utterance(user_id, pcm))
@@ -136,9 +164,27 @@ class VoiceConversationSink(voice_recv.AudioSink):
 
     async def _process_utterance(self, user_id: int, pcm: bytes) -> None:
         guild = self._bot.get_guild(self._guild_id)
-        if guild is None or guild.get_member(user_id) is None:
+        if guild is None:
             return
+        member = guild.get_member(user_id)
+        if member is None:
+            get_user = getattr(self._bot, "get_user", None)
+            if not callable(get_user) or get_user(user_id) is None:
+                self._diagnostics.record_utterance_stage(
+                    self._guild_id,
+                    user_id,
+                    "uncached_user_dropped",
+                    pcm=pcm,
+                    level=logging.WARNING,
+                )
+                logger.debug(
+                    "Ignored voice utterance for uncached user %s in guild %s.",
+                    user_id,
+                    self._guild_id,
+                )
+                return
         try:
+            duration_s = len(pcm) / (SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH)
             wav = pcm_to_wav(pcm)
             now = time.monotonic()
             window_start = now - VOICE_REQUEST_WINDOW_SECONDS
@@ -148,18 +194,39 @@ class VoiceConversationSink(voice_recv.AudioSink):
             ):
                 _voice_request_timestamps.popleft()
             if len(_voice_request_timestamps) >= MAX_VOICE_REQUESTS_PER_MINUTE:
+                self._diagnostics.record_utterance_stage(
+                    self._guild_id,
+                    user_id,
+                    "voice_quota_skipped",
+                    pcm=pcm,
+                    level=logging.WARNING,
+                )
                 logger.info(
                     "Skipped voice request because the global per-minute quota was reached."
                 )
                 return
             _voice_request_timestamps.append(now)
+            self._diagnostics.record_utterance_stage(
+                self._guild_id,
+                user_id,
+                "forwarded_to_ai",
+                pcm=pcm,
+                detail=f"duration_s={duration_s:.2f} wav_bytes={len(wav)}",
+            )
+            logger.info(
+                "Dispatching voice utterance for user %s (%.2fs, %d WAV bytes).",
+                user_id,
+                duration_s,
+                len(wav),
+            )
             await self._on_utterance(user_id, wav)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning(
-                "Could not process a voice utterance (%s).",
+            logger.exception(
+                "Could not process a voice utterance (%s): %s",
                 type(error).__name__,
+                error,
             )
 
     def cleanup(self) -> None:

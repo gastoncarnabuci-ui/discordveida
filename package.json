@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "build": "node --check server.mjs && python3 -B -m py_compile src/discord_bot/__main__.py src/discord_bot/ai.py src/discord_bot/bot.py src/discord_bot/dave_voice.py src/discord_bot/instance_lock.py src/discord_bot/quota.py src/discord_bot/voice.py src/discord_bot/voice_input.py src/discord_bot/voice_state_monitor.py tests/test_quota_and_lock.py tests/test_voice_conversation.py",
+    "build": "node --check server.mjs && python3 -B -m py_compile src/discord_bot/__main__.py src/discord_bot/ai.py src/discord_bot/bot.py src/discord_bot/dave_voice.py src/discord_bot/instance_lock.py src/discord_bot/quota.py src/discord_bot/voice.py src/discord_bot/voice_input.py src/discord_bot/voice_packet_diag.py src/discord_bot/voice_state_monitor.py tests/test_quota_and_lock.py tests/test_voice_conversation.py",
     "lint": "node --check server.mjs && python3 -B -m unittest tests/test_quota_and_lock.py -v"
   },
   "private": true,

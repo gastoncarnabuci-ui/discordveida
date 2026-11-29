@@ -10,6 +10,7 @@ import discord
 from discord.ext import voice_recv
 from discord.utils import MISSING
 
+from .voice_packet_diag import get_voice_packet_diagnostics
 from .voice_state_monitor import log_voice_client_state
 
 try:
@@ -473,12 +474,15 @@ class DavePacketDecoder(PacketDecoder):
 
     def _process_packet(self, packet: Any) -> Any:
         pcm = None
+        diag = get_voice_packet_diagnostics()
+        guild_id = getattr(getattr(self.vc, "guild", None), "id", None)
         member = self._get_cached_member()
         if member is None:
             self._cached_id = self.sink.voice_client._get_id_from_ssrc(self.ssrc)
             member = self._get_cached_member()
 
         if member is None:
+            diag.record_dave_drop(guild_id, self._cached_id, "member_unknown")
             return self._drop_packet(packet)
 
         conn = self.vc._connection
@@ -490,9 +494,25 @@ class DavePacketDecoder(PacketDecoder):
         if not is_silence and payload is not None:
             if session is None:
                 if dave_version > 0:
+                    diag.record_dave_drop(
+                        guild_id,
+                        member.id,
+                        "session_is_none",
+                        session_is_none=True,
+                        ready=False,
+                        protocol_version=dave_version,
+                    )
                     return self._drop_dave_warmup_packet(packet, reason="session_is_none")
             else:
                 if not has_dave or MediaType is None:
+                    diag.record_dave_drop(
+                        guild_id,
+                        member.id,
+                        "missing_dave",
+                        session_is_none=False,
+                        ready=bool(getattr(session, "ready", False)),
+                        protocol_version=dave_version,
+                    )
                     return self._drop_packet(packet, warn_dave=True)
 
                 can_passthrough = getattr(session, "can_passthrough", None)
@@ -516,22 +536,65 @@ class DavePacketDecoder(PacketDecoder):
                         self._dave_drop_warned = False
                         self._dave_wait_started_at = None
                         self._logged_drop_reason = None
+                        diag.record_dave_decrypt(
+                            guild_id,
+                            member.id,
+                            len(packet.decrypted_data),
+                            passthrough=False,
+                        )
                     except Exception:
                         if not passthrough:
+                            diag.record_dave_drop(
+                                guild_id,
+                                member.id,
+                                "decrypt_failed",
+                                session_is_none=False,
+                                ready=is_ready,
+                                protocol_version=dave_version,
+                            )
                             return self._drop_dave_warmup_packet(
                                 packet, reason="decrypt_failed"
                             )
+                        diag.record_dave_decrypt(
+                            guild_id,
+                            member.id,
+                            len(payload),
+                            passthrough=True,
+                        )
                 elif passthrough:
                     self._dave_drop_warned = False
                     self._dave_wait_started_at = None
                     self._logged_drop_reason = None
+                    diag.record_dave_decrypt(
+                        guild_id,
+                        member.id,
+                        len(payload),
+                        passthrough=True,
+                    )
                 else:
+                    diag.record_dave_drop(
+                        guild_id,
+                        member.id,
+                        "session_not_ready",
+                        session_is_none=False,
+                        ready=is_ready,
+                        protocol_version=dave_version,
+                    )
                     return self._drop_dave_warmup_packet(
                         packet, reason="session_not_ready"
                     )
 
         if not self.sink.wants_opus():
             packet, pcm = self._decode_packet(packet)
+            if not is_silence and not pcm:
+                diag.record_dave_drop(
+                    guild_id,
+                    member.id,
+                    "opus_decode_empty",
+                    session_is_none=session is None,
+                    ready=bool(getattr(session, "ready", False)) if session is not None else False,
+                    protocol_version=dave_version,
+                )
 
         data = VoiceData(packet, member, pcm=pcm)
         self._last_seq = packet.sequence
@@ -557,16 +620,44 @@ class DaveAudioReader(AudioReader):
 class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
     """VoiceRecvClient with davey >= 0.2.0 handshake and packet decryption fixes."""
 
+    def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
+        super().__init__(client, channel)
+        self._encrypt_drop_warned = False
+
     def create_connection_state(self) -> VoiceConnectionState:
         return DaveVoiceConnectionState(self, hook=voice_recv_hook)
 
     def _get_voice_packet(self, data: bytes) -> bytes | None:
         packet = data
-        session = self._connection.dave_session
-        if session is not None and self._connection.can_encrypt:
-            if not getattr(session, "can_encrypt", True):
+        conn = self._connection
+        session = getattr(conn, "dave_session", None)
+        dave_version = getattr(conn, "dave_protocol_version", 0)
+        downgraded = bool(getattr(conn, "dave_downgraded", False))
+
+        if dave_version > 0 and not downgraded:
+            if (
+                session is None
+                or not getattr(conn, "can_encrypt", False)
+                or not getattr(session, "can_encrypt", True)
+            ):
+                if not self._encrypt_drop_warned:
+                    self._encrypt_drop_warned = True
+                    logger.warning(
+                        "Dropped outgoing voice packet because DAVE encryption is not ready "
+                        "(session_is_none=%s, conn_can_encrypt=%s, session_ready=%s, "
+                        "session_can_encrypt=%s, protocol_version=%s, epoch=%s, pending=%s).",
+                        session is None,
+                        bool(getattr(conn, "can_encrypt", False)),
+                        bool(getattr(session, "ready", False)) if session is not None else False,
+                        bool(getattr(session, "can_encrypt", False)) if session is not None else False,
+                        dave_version,
+                        getattr(session, "epoch", None) if session is not None else None,
+                        dict(getattr(conn, "dave_pending_transitions", {})),
+                    )
                 return None
+            self._encrypt_drop_warned = False
             packet = session.encrypt_opus(data)
+
         header = bytearray(12)
         header[0] = 0x80
         header[1] = 0x78
@@ -615,21 +706,23 @@ class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
         super().stop_listening()
         log_voice_client_state(self, event="listen_stop")
 
+    @staticmethod
+    def _is_conn_dave_ready(conn: Any) -> bool:
+        if getattr(conn, "dave_protocol_version", 0) == 0 or getattr(conn, "dave_downgraded", False):
+            return True
+        session = getattr(conn, "dave_session", None)
+        return bool(
+            session is not None
+            and getattr(session, "ready", False)
+            and getattr(session, "can_encrypt", True)
+        )
+
     async def wait_until_dave_ready(self, timeout: float = 2.5) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.is_connected():
                 return False
-            conn = self._connection
-            if getattr(conn, "dave_protocol_version", 0) == 0:
-                return True
-            session = getattr(conn, "dave_session", None)
-            if session is not None and bool(getattr(session, "ready", False)):
+            if self._is_conn_dave_ready(self._connection):
                 return True
             await asyncio.sleep(0.05)
-        conn = self._connection
-        session = getattr(conn, "dave_session", None)
-        return bool(
-            getattr(conn, "dave_protocol_version", 0) == 0
-            or (session is not None and bool(getattr(session, "ready", False)))
-        )
+        return self._is_conn_dave_ready(self._connection)

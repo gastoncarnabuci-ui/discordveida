@@ -632,6 +632,277 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("session_ready:False->True", joined)
         self.assertNotIn("33, 44", joined)
 
+    async def test_sink_flushes_half_second_utterance_and_uses_bot_get_user_fallback(self) -> None:
+        received: list[tuple[int, bytes]] = []
+        user = SimpleNamespace(id=88, bot=False)
+        voice_client = SimpleNamespace(is_playing=lambda: False)
+        guild = SimpleNamespace(
+            voice_client=voice_client,
+            get_member=lambda user_id: None,
+        )
+        bot = SimpleNamespace(
+            get_guild=lambda guild_id: guild,
+            get_user=lambda user_id: user if user_id == user.id else None,
+        )
+
+        async def handle(user_id: int, wav: bytes) -> None:
+            received.append((user_id, wav))
+
+        sink = VoiceConversationSink(bot, 22, handle)
+        half_sec_plus_pcm = b"\x00" * int(voice_input.SAMPLE_RATE * voice_input.CHANNELS * voice_input.SAMPLE_WIDTH * 0.6)
+        sink.write(user, SimpleNamespace(pcm=half_sec_plus_pcm))
+        await asyncio.sleep(SILENCE_WINDOW_SECONDS + 0.15)
+
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0][0], user.id)
+        sink.cleanup()
+        await asyncio.sleep(0)
+
+    async def test_empty_voice_transcript_does_not_trigger_cooldown_on_next_speech(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+            responses = iter(
+                [
+                    SimpleNamespace(text='{"transcript":"","answer":""}'),
+                    SimpleNamespace(text='{"transcript":"Hola bot","answer":"Qué tal."}'),
+                ]
+            )
+
+            async def scripted_generate(**kwargs: object) -> SimpleNamespace:
+                return next(responses)
+
+            fake.aio.models.generate_content = scripted_generate
+
+            first = await service.answer_audio(99, 10, b"silence-wav")
+            self.assertEqual(first, "")
+            second = await service.answer_audio(99, 10, b"speech-wav")
+            self.assertEqual(second, "Qué tal.")
+            await service.close()
+
+    async def test_voice_output_sends_fallback_on_missing_speak_perm_and_playback_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+
+            fallback_channel = SimpleNamespace(send=AsyncMock())
+            voice_channel = SimpleNamespace(
+                permissions_for=lambda member: SimpleNamespace(speak=False),
+            )
+            voice_client = SimpleNamespace(
+                is_connected=lambda: True,
+                channel=voice_channel,
+                play=MagicMock(),
+                stop=MagicMock(),
+            )
+            bot_member = SimpleNamespace(
+                voice=SimpleNamespace(mute=False, self_mute=False, suppress=False)
+            )
+            guild = SimpleNamespace(id=55, voice_client=voice_client, me=bot_member)
+            fake_bot = SimpleNamespace(get_guild=lambda gid: guild if gid == 55 else None)
+            output = VoiceOutput(fake_bot, service)  # type: ignore[arg-type]
+
+            await output.enqueue(55, "Sin permiso", fallback_channel=fallback_channel)
+            await asyncio.sleep(0.05)
+            fallback_channel.send.assert_awaited_once()
+            self.assertIn("Sin permiso", fallback_channel.send.await_args.args[0])
+
+            # Now allow speak permission, but make voice_client.play trigger an error callback
+            fallback_channel.send.reset_mock()
+            voice_channel.permissions_for = lambda member: SimpleNamespace(speak=True)
+
+            def fake_play(source: object, *, after: object = None) -> None:
+                if callable(after):
+                    after(RuntimeError("ffmpeg pipe died"))
+
+            voice_client.play = fake_play
+            with patch("discord.FFmpegPCMAudio", return_value=object()):
+                await output.enqueue(55, "Error de audio", fallback_channel=fallback_channel)
+                await asyncio.sleep(0.05)
+
+            fallback_channel.send.assert_awaited_once()
+            self.assertIn("Error de audio", fallback_channel.send.await_args.args[0])
+            await output.close()
+            await service.close()
+
+    def test_dave_voice_client_logs_warning_when_session_cannot_encrypt(self) -> None:
+        from discord_bot import dave_voice
+
+        session = SimpleNamespace(ready=True, can_encrypt=False, epoch=1)
+        conn = SimpleNamespace(
+            dave_session=session,
+            can_encrypt=True,
+            dave_protocol_version=1,
+            dave_pending_transitions={},
+        )
+        fake_vc = SimpleNamespace(
+            _connection=conn,
+            _encrypt_drop_warned=False,
+        )
+        with self.assertLogs("discord_bot.dave_voice", level="WARNING") as captured:
+            pkt = dave_voice.DaveVoiceRecvClient._get_voice_packet(fake_vc, b"opus")  # type: ignore[arg-type]
+        self.assertIsNone(pkt)
+        self.assertTrue(fake_vc._encrypt_drop_warned)
+        self.assertIn("DAVE encryption is not ready", "\n".join(captured.output))
+
+    def test_voice_packet_diagnostics_distinguishes_valid_audio_silence_and_dave_drops(self) -> None:
+        from discord_bot.voice_packet_diag import VoicePacketDiagnostics, inspect_pcm_frame
+
+        valid_pcm = b"\x00\x04\x00\xfc" * 480
+        silent_pcm = b"\x00\x00\x00\x00" * 480
+        invalid_pcm = b"\x01\x02\x03"
+
+        valid_info = inspect_pcm_frame(valid_pcm)
+        self.assertTrue(valid_info.is_valid_audio)
+        self.assertFalse(valid_info.is_silence)
+        self.assertGreater(valid_info.peak_abs, 0)
+
+        silent_info = inspect_pcm_frame(silent_pcm)
+        self.assertFalse(silent_info.is_valid_audio)
+        self.assertTrue(silent_info.is_silence)
+
+        invalid_info = inspect_pcm_frame(invalid_pcm)
+        self.assertFalse(invalid_info.aligned_pcm16_stereo)
+        self.assertFalse(invalid_info.is_valid_audio)
+
+        diag = VoicePacketDiagnostics(report_interval_seconds=0.0)
+        with self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as captured:
+            diag.record_dave_drop(
+                10,
+                20,
+                "session_is_none",
+                session_is_none=True,
+                ready=False,
+                protocol_version=1,
+            )
+            diag.record_dave_decrypt(10, 20, 48, passthrough=False)
+            diag.record_sink_packet(10, 20, silent_pcm)
+            diag.record_sink_packet(10, 20, valid_pcm)
+            diag.record_utterance_stage(10, 20, "forwarded_to_ai", pcm=valid_pcm, detail="wav_bytes=1964")
+
+        snap = diag.get_snapshot(10, 20)
+        self.assertEqual(snap["dave_dropped_packets"], {"session_is_none": 1})
+        self.assertEqual(snap["dave_decrypted_packets"], 1)
+        self.assertEqual(snap["sink_packets_silent"], 1)
+        self.assertEqual(snap["sink_packets_valid_audio"], 1)
+        logs = "\n".join(captured.output)
+        self.assertIn("stage=dave_drop reason=session_is_none", logs)
+        self.assertIn("stage=sink_silence_only", logs)
+        self.assertIn("stage=forwarded_to_ai valid_audio=True", logs)
+
+    def test_dave_voice_client_drops_unencrypted_packet_when_session_is_none(self) -> None:
+        from discord_bot import dave_voice
+
+        conn = SimpleNamespace(
+            dave_session=None,
+            can_encrypt=False,
+            dave_protocol_version=1,
+            dave_downgraded=False,
+            dave_pending_transitions={},
+        )
+        fake_vc = SimpleNamespace(
+            _connection=conn,
+            _encrypt_drop_warned=False,
+        )
+        with self.assertLogs("discord_bot.dave_voice", level="WARNING") as captured:
+            pkt = dave_voice.DaveVoiceRecvClient._get_voice_packet(fake_vc, b"opus")  # type: ignore[arg-type]
+        self.assertIsNone(pkt)
+        self.assertIn("session_is_none=True", "\n".join(captured.output))
+
+    async def test_voice_output_sends_fallback_when_dave_encryption_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+            fake = FakeClient()
+            service._client = fake  # type: ignore[assignment]
+
+            fallback_channel = SimpleNamespace(send=AsyncMock())
+            voice_channel = SimpleNamespace(
+                permissions_for=lambda member: SimpleNamespace(speak=True),
+            )
+            voice_client = SimpleNamespace(
+                is_connected=lambda: True,
+                channel=voice_channel,
+                wait_until_dave_ready=AsyncMock(return_value=False),
+                play=MagicMock(),
+                stop=MagicMock(),
+            )
+            bot_member = SimpleNamespace(
+                voice=SimpleNamespace(mute=False, self_mute=False, suppress=False)
+            )
+            guild = SimpleNamespace(id=55, voice_client=voice_client, me=bot_member)
+            fake_bot = SimpleNamespace(get_guild=lambda gid: guild if gid == 55 else None)
+            output = VoiceOutput(fake_bot, service)  # type: ignore[arg-type]
+
+            await output.enqueue(55, "Saludo pendiente", fallback_channel=fallback_channel)
+            await asyncio.sleep(0.05)
+
+            voice_client.wait_until_dave_ready.assert_awaited_once()
+            voice_client.play.assert_not_called()
+            fallback_channel.send.assert_awaited_once()
+            self.assertIn("DAVE", fallback_channel.send.await_args.args[0])
+            await output.close()
+            await service.close()
+
+    async def test_escuchar_speaks_hola_greeting_when_activated(self) -> None:
+        with (
+            patch("discord.opus.is_loaded", return_value=True),
+            patch("discord.opus.load_opus"),
+        ):
+            bot = build_bot()
+        self.addAsyncCleanup(bot.close)
+
+        escuchar_cmd = next(c for c in bot.tree.get_commands() if c.name == "escuchar")
+        owner_role = SimpleNamespace(id=1, name="Owners:purple_heart:")
+        text_channel = SimpleNamespace(id=300, name="general", send=AsyncMock())
+
+        class FakeVoiceClient(voice_recv.VoiceRecvClient):
+            def __init__(self, voice_ch: object) -> None:
+                self.channel = voice_ch
+                self.listen = MagicMock()
+                self.wait_until_dave_ready = AsyncMock(return_value=True)
+
+            def is_connected(self) -> bool:
+                return True
+
+            def is_listening(self) -> bool:
+                return False
+
+        voice_channel = SimpleNamespace(
+            id=777,
+            mention="<#777>",
+            permissions_for=lambda m: SimpleNamespace(speak=True),
+        )
+        vc = FakeVoiceClient(voice_channel)
+        guild = SimpleNamespace(
+            id=10,
+            voice_client=vc,
+            me=None,
+            text_channels=[text_channel],
+        )
+        member = MagicMock(spec=discord.Member)
+        member.display_name = "Tester"
+        member.roles = [owner_role]
+        member.voice = SimpleNamespace(channel=voice_channel)
+        interaction = SimpleNamespace(
+            guild=guild,
+            guild_id=guild.id,
+            channel=text_channel,
+            user=member,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+        with patch.object(VoiceOutput, "enqueue", new=AsyncMock(return_value=True)) as mock_enqueue:
+            await escuchar_cmd.callback(interaction)  # type: ignore[arg-type]
+
+        vc.wait_until_dave_ready.assert_awaited_once()
+        vc.listen.assert_called_once()
+        mock_enqueue.assert_awaited_once()
+        self.assertEqual(mock_enqueue.await_args.args[0], guild.id)
+        self.assertIn("Hola", mock_enqueue.await_args.args[1])
+
 
 if __name__ == "__main__":
     unittest.main()

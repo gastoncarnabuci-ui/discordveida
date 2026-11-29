@@ -94,6 +94,11 @@ class VoiceOutput:
                             logger.warning(
                                 "Voice playback skipped: the bot lacks Speak permission."
                             )
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                "Sin permiso de Hablar en el canal de voz",
+                            )
                             continue
                         voice_state = bot_member.voice
                         if voice_state is not None and (
@@ -104,8 +109,14 @@ class VoiceOutput:
                             logger.warning(
                                 "Voice playback skipped: the bot is muted or suppressed."
                             )
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                "El bot está silenciado o suprimido en voz",
+                            )
                             continue
 
+                    logger.info("Synthesizing TTS speech (%d chars).", len(text))
                     try:
                         audio = await self._answer_service.synthesize_speech(text)
                     except DailyQuotaExceeded as error:
@@ -125,15 +136,40 @@ class VoiceOutput:
                         )
                         continue
 
-                    if not audio or not voice_client.is_connected():
+                    if not audio:
+                        logger.warning("TTS synthesis returned empty audio.")
+                        await self._send_text_fallback(
+                            fallback_channel,
+                            text,
+                            "Gemini no devolvió audio TTS",
+                        )
                         continue
+                    if not voice_client.is_connected():
+                        logger.warning("Voice playback skipped: voice client disconnected before playback.")
+                        continue
+                    wait_ready = getattr(voice_client, "wait_until_dave_ready", None)
+                    if callable(wait_ready):
+                        dave_ready = await wait_ready(timeout=2.5)
+                        if not dave_ready:
+                            logger.warning(
+                                "Voice playback skipped: DAVE encryption did not become ready in time."
+                            )
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                "La sesión de cifrado DAVE aún no está lista para enviar voz",
+                            )
+                            continue
                     logger.info("Generated voice WAV audio (%s bytes).", len(audio))
 
                     source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)
                     playback_done = asyncio.Event()
+                    playback_error: Exception | None = None
                     loop = asyncio.get_running_loop()
 
                     def after_playback(error: Exception | None) -> None:
+                        nonlocal playback_error
+                        playback_error = error
                         if error is not None:
                             logger.warning(
                                 "Discord voice playback failed (%s): %s",
@@ -151,6 +187,18 @@ class VoiceOutput:
                     except TimeoutError:
                         voice_client.stop()
                         logger.warning("Discord voice playback timed out.")
+                        await self._send_text_fallback(
+                            fallback_channel,
+                            text,
+                            "Tiempo de espera agotado al reproducir voz",
+                        )
+                    else:
+                        if playback_error is not None:
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                f"Error al reproducir voz ({type(playback_error).__name__})",
+                            )
                 except Exception as error:
                     logger.exception(
                         "Could not speak a response in Discord (%s): %s",

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import io
 import json
 import logging
@@ -265,7 +267,6 @@ class AnswerService:
             elapsed = now - self._last_request.get(user_id, 0)
             if elapsed < COOLDOWN_SECONDS:
                 raise UserCooldown
-            self._last_request[user_id] = now
             reply_number = self._reply_counts.get(user_id, 0) + 1
 
             history_key = (channel_id, user_id)
@@ -343,16 +344,22 @@ class AnswerService:
                 )
                 return "No pude entender el audio. Inténtalo otra vez en un momento."
 
+            raw_text = (response.text or "").strip()
+            if raw_text.startswith("```"):
+                raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
             try:
-                parsed = json.loads(response.text or "{}")
+                parsed = json.loads(raw_text or "{}")
             except (json.JSONDecodeError, TypeError):
-                logger.warning("Gemini returned an invalid voice response.")
+                logger.warning("Gemini returned an invalid voice response: %r", raw_text[:200])
+                self._last_request[user_id] = time.monotonic()
                 return "No pude entender el audio. Prueba con una frase más corta."
 
             transcript = str(parsed.get("transcript", "")).strip()
             answer = str(parsed.get("answer", "")).strip()
             if not transcript:
+                logger.info("Gemini heard no intelligible speech in voice utterance for user %s.", user_id)
                 return ""
+            self._last_request[user_id] = time.monotonic()
             if not answer:
                 return "No entendí bien la pregunta. ¿Puedes repetirla?"
 
@@ -409,8 +416,15 @@ class AnswerService:
         if not audio_data:
             raise RuntimeError("Gemini returned no audio data.")
         if isinstance(audio_data, str):
-            raise RuntimeError("Gemini returned audio in an unsupported encoding.")
-        return ensure_tts_wav(bytes(audio_data), mime_type)
+            try:
+                audio_bytes = base64.b64decode(audio_data, validate=True)
+            except (binascii.Error, ValueError) as error:
+                raise RuntimeError(
+                    "Gemini returned audio in an unsupported encoding."
+                ) from error
+        else:
+            audio_bytes = bytes(audio_data)
+        return ensure_tts_wav(audio_bytes, mime_type)
 
     async def close(self) -> None:
         if self._client is not None:
