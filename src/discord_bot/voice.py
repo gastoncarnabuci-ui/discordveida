@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from typing import Any
 
 import discord
 from discord.ext import commands
 
 from .ai import AnswerService
+from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded
 
 logger = logging.getLogger(__name__)
 MAX_QUEUED_ANNOUNCEMENTS = 5
@@ -19,11 +21,17 @@ class VoiceOutput:
     def __init__(self, bot: commands.Bot, answer_service: AnswerService) -> None:
         self._bot = bot
         self._answer_service = answer_service
-        self._queues: dict[int, asyncio.Queue[str]] = {}
+        self._queues: dict[int, asyncio.Queue[tuple[str, Any | None]]] = {}
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._closing = False
 
-    async def enqueue(self, guild_id: int, text: str) -> bool:
+    async def enqueue(
+        self,
+        guild_id: int,
+        text: str,
+        *,
+        fallback_channel: Any | None = None,
+    ) -> bool:
         if self._closing:
             return False
         guild = self._bot.get_guild(guild_id)
@@ -35,7 +43,7 @@ class VoiceOutput:
             logger.warning("Voice speech queue is full for a guild.")
             return False
 
-        queue.put_nowait(text)
+        queue.put_nowait((text, fallback_channel))
         worker = self._workers.get(guild_id)
         if worker is None or worker.done():
             self._workers[guild_id] = asyncio.create_task(
@@ -43,11 +51,34 @@ class VoiceOutput:
             )
         return True
 
-    async def _play_queue(self, guild_id: int, queue: asyncio.Queue[str]) -> None:
+    async def _send_text_fallback(
+        self,
+        fallback_channel: Any | None,
+        text: str,
+        reason: str,
+    ) -> None:
+        if fallback_channel is None or not callable(getattr(fallback_channel, "send", None)):
+            return
+        message = f"🔇 *({reason})* {text}".strip()
+        if len(message) > 1900:
+            message = message[:1899].rstrip() + "…"
+        try:
+            await fallback_channel.send(
+                message,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as error:
+            logger.exception("Could not send TTS text fallback: %s", error)
+
+    async def _play_queue(
+        self,
+        guild_id: int,
+        queue: asyncio.Queue[tuple[str, Any | None]],
+    ) -> None:
         current_task = asyncio.current_task()
         try:
             while not queue.empty():
-                text = await queue.get()
+                text, fallback_channel = await queue.get()
                 try:
                     guild = self._bot.get_guild(guild_id)
                     voice_client = guild.voice_client if guild is not None else None
@@ -75,10 +106,28 @@ class VoiceOutput:
                             )
                             continue
 
-                    audio = await self._answer_service.synthesize_speech(text)
+                    try:
+                        audio = await self._answer_service.synthesize_speech(text)
+                    except DailyQuotaExceeded as error:
+                        logger.warning("TTS daily quota exhausted: %s", error)
+                        await self._send_text_fallback(
+                            fallback_channel,
+                            text,
+                            "Cuota diaria de voz TTS agotada",
+                        )
+                        continue
+                    except GlobalRateLimitExceeded as error:
+                        logger.warning("Gemini global RPM reached during TTS: %s", error)
+                        await self._send_text_fallback(
+                            fallback_channel,
+                            text,
+                            "Límite por minuto de Gemini alcanzado para voz",
+                        )
+                        continue
+
                     if not audio or not voice_client.is_connected():
                         continue
-                    logger.info("Generated voice audio (%s bytes).", len(audio))
+                    logger.info("Generated voice WAV audio (%s bytes).", len(audio))
 
                     source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)
                     playback_done = asyncio.Event()
@@ -87,8 +136,9 @@ class VoiceOutput:
                     def after_playback(error: Exception | None) -> None:
                         if error is not None:
                             logger.warning(
-                                "Discord voice playback failed (%s).",
+                                "Discord voice playback failed (%s): %s",
                                 type(error).__name__,
+                                error,
                             )
                         else:
                             logger.info("Discord voice playback finished.")
@@ -102,9 +152,15 @@ class VoiceOutput:
                         voice_client.stop()
                         logger.warning("Discord voice playback timed out.")
                 except Exception as error:
-                    logger.warning(
-                        "Could not speak a response in Discord (%s).",
+                    logger.exception(
+                        "Could not speak a response in Discord (%s): %s",
                         type(error).__name__,
+                        error,
+                    )
+                    await self._send_text_fallback(
+                        fallback_channel,
+                        text,
+                        "No pude reproducir la respuesta por voz",
                     )
                 finally:
                     queue.task_done()

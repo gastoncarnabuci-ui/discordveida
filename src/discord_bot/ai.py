@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
+import re
 import time
+import wave
 from collections import deque
 from typing import Any, Deque
 
 from google import genai
 from google.genai import errors, types
+
+from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +25,8 @@ MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY_MESSAGES = 10
 COOLDOWN_SECONDS = 6
 MAX_QUESTION_LENGTH = 1500
+DEFAULT_TTS_SAMPLE_RATE = 24_000
+_RATE_PARAM_RE = re.compile(r"(?:^|;)\s*rate=(\d+)\s*(?:;|$)", re.IGNORECASE)
 
 VOICE_ANSWER_SCHEMA = {
     "type": "OBJECT",
@@ -56,13 +63,56 @@ def gemini_error_reply(status_code: object) -> str:
     return "Gemini no pudo responder. Revisa la clave y los límites de la API e inténtalo de nuevo."
 
 
+def pcm_l16_to_wav(pcm: bytes, sample_rate: int = DEFAULT_TTS_SAMPLE_RATE) -> bytes:
+    """Wrap raw 16-bit mono PCM audio in a WAV container."""
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm)
+    return output.getvalue()
+
+
+def ensure_tts_wav(audio_bytes: bytes, mime_type: str | None) -> bytes:
+    """Validate TTS audio output and convert raw audio/L16 PCM into WAV."""
+    normalized_mime = (mime_type or "").strip()
+    lower_mime = normalized_mime.lower()
+
+    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return audio_bytes
+
+    if lower_mime.startswith("audio/l16"):
+        match = _RATE_PARAM_RE.search(normalized_mime)
+        sample_rate = DEFAULT_TTS_SAMPLE_RATE
+        if match:
+            parsed_rate = int(match.group(1))
+            if parsed_rate <= 0:
+                raise RuntimeError(
+                    f"Frecuencia inválida en audio TTS (mime_type={normalized_mime})."
+                )
+            sample_rate = parsed_rate
+        return pcm_l16_to_wav(audio_bytes, sample_rate=sample_rate)
+
+    raise RuntimeError(
+        f"Formato de audio TTS no soportado (mime_type={normalized_mime or 'desconocido'})."
+    )
+
+
 class AnswerService:
-    def __init__(self) -> None:
+    def __init__(self, quota_tracker: QuotaTracker | None = None) -> None:
         self._client: genai.Client | None = None
         self._histories: dict[tuple[int, int], Deque[dict[str, str]]] = {}
         self._last_request: dict[int, float] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._reply_counts: dict[int, int] = {}
+        self._quota = quota_tracker or QuotaTracker()
+
+    def has_text_quota(self) -> bool:
+        return self._quota.has_quota("text")
+
+    def has_tts_quota(self) -> bool:
+        return self._quota.has_quota("tts")
 
     def _system_instruction(self, reply_number: int) -> str:
         if reply_number % 3 == 0:
@@ -144,6 +194,21 @@ class AnswerService:
             )
 
             try:
+                self._quota.reserve_text()
+            except DailyQuotaExceeded as error:
+                logger.warning("Gemini text daily quota reached (%s/%s).", error.used, error.limit)
+                return (
+                    f"Se alcanzó el límite diario de texto de Gemini ({error.used}/{error.limit}). "
+                    "Se reinicia a la medianoche de America/Los_Angeles."
+                )
+            except GlobalRateLimitExceeded as error:
+                logger.warning("Gemini global RPM limit reached (%s/min).", error.limit)
+                return (
+                    f"Se alcanzó el límite global de solicitudes por minuto ({error.limit}/min). "
+                    "Espera un momento e inténtalo de nuevo."
+                )
+
+            try:
                 response = await self._generate_content_with_retry(
                     model=MODEL,
                     contents=contents,
@@ -154,16 +219,24 @@ class AnswerService:
                 )
             except errors.APIError as error:
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
-                logger.warning("Gemini API request failed (status=%s).", status_code or "unknown")
+                logger.warning(
+                    "Gemini API request failed (status=%s): %s",
+                    status_code or "unknown",
+                    error,
+                )
                 return gemini_error_reply(status_code)
             except TimeoutError:
                 logger.warning("Gemini API request timed out.")
                 return "Gemini tardó demasiado en responder. Inténtalo otra vez en un momento."
-            except RuntimeError:
-                logger.error("The Gemini API key is not configured.")
+            except RuntimeError as error:
+                logger.error("The Gemini API key is not configured or failed: %s", error)
                 return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
             except Exception as error:
-                logger.warning("Gemini request failed (%s).", type(error).__name__)
+                logger.exception(
+                    "Gemini request failed (%s): %s",
+                    type(error).__name__,
+                    error,
+                )
                 return "No pude obtener una respuesta de Gemini. Inténtalo de nuevo en un momento."
 
             answer = response.text
@@ -223,6 +296,21 @@ class AnswerService:
             )
 
             try:
+                self._quota.reserve_text()
+            except DailyQuotaExceeded as error:
+                logger.warning("Gemini voice/text daily quota reached (%s/%s).", error.used, error.limit)
+                return (
+                    f"Se alcanzó el límite diario de texto de Gemini ({error.used}/{error.limit}). "
+                    "Se reinicia a la medianoche de America/Los_Angeles."
+                )
+            except GlobalRateLimitExceeded as error:
+                logger.warning("Gemini global RPM limit reached (%s/min).", error.limit)
+                return (
+                    f"Se alcanzó el límite global de solicitudes por minuto ({error.limit}/min). "
+                    "Espera un momento e inténtalo de nuevo."
+                )
+
+            try:
                 response = await self._generate_content_with_retry(
                     model=MODEL,
                     contents=contents,
@@ -236,18 +324,23 @@ class AnswerService:
             except errors.APIError as error:
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
                 logger.warning(
-                    "Gemini voice request failed (status=%s).",
+                    "Gemini voice request failed (status=%s): %s",
                     status_code or "unknown",
+                    error,
                 )
                 return gemini_error_reply(status_code)
             except TimeoutError:
                 logger.warning("Gemini voice request timed out.")
                 return "Gemini tardó demasiado en entender el audio. Inténtalo otra vez."
-            except RuntimeError:
-                logger.error("The Gemini API key is not configured.")
+            except RuntimeError as error:
+                logger.error("The Gemini API key is not configured or failed: %s", error)
                 return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
             except Exception as error:
-                logger.warning("Gemini voice request failed (%s).", type(error).__name__)
+                logger.exception(
+                    "Gemini voice request failed (%s): %s",
+                    type(error).__name__,
+                    error,
+                )
                 return "No pude entender el audio. Inténtalo otra vez en un momento."
 
             try:
@@ -274,6 +367,7 @@ class AnswerService:
         if not text:
             return b""
 
+        self._quota.reserve_tts()
         response = await self._generate_content_with_retry(
             model=TTS_MODEL,
             contents=[
@@ -302,19 +396,21 @@ class AnswerService:
         candidates = getattr(response, "candidates", None) or []
         content = getattr(candidates[0], "content", None) if candidates else None
         parts = getattr(content, "parts", None) or []
-        audio_data = next(
+        inline_data = next(
             (
-                getattr(getattr(part, "inline_data", None), "data", None)
+                getattr(part, "inline_data", None)
                 for part in parts
                 if getattr(getattr(part, "inline_data", None), "data", None)
             ),
             None,
         )
+        audio_data = getattr(inline_data, "data", None) if inline_data is not None else None
+        mime_type = getattr(inline_data, "mime_type", None) if inline_data is not None else None
         if not audio_data:
             raise RuntimeError("Gemini returned no audio data.")
         if isinstance(audio_data, str):
             raise RuntimeError("Gemini returned audio in an unsupported encoding.")
-        return bytes(audio_data)
+        return ensure_tts_wav(bytes(audio_data), mime_type)
 
     async def close(self) -> None:
         if self._client is not None:

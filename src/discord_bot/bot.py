@@ -5,7 +5,6 @@ import copy
 import logging
 import os
 import re
-import time
 
 import discord
 from discord import app_commands
@@ -13,6 +12,7 @@ from discord.ext import commands, voice_recv
 from discord.http import Route
 
 from .ai import AnswerService, UserCooldown
+from .instance_lock import InstanceLock, InstanceLockError
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
 
@@ -24,11 +24,11 @@ logger = logging.getLogger("discord_answers_bot")
 
 MAX_REPLY_LENGTH = 1900
 DEFAULT_AUTOJOIN_ROLE_NAME = "Owners:purple_heart:"
-AUTO_REPLY_COOLDOWN_SECONDS = 45
+VOICE_LEAVE_GRACE_SECONDS = 10.0
 APP_DESCRIPTION = (
     "Bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
     "/salir: desconecta; /escuchar: responde al micrófono; /callar: pausa la escucha; "
-    "/probarvoz: prueba el audio; /ayuda: muestra comandos. Conversa en #general con límites."
+    "/probarvoz: prueba el audio; /ayuda: muestra comandos. Responde al mencionarlo o responderle."
 )
 
 
@@ -134,7 +134,10 @@ async def _announce_voice_join(
         return False
 
 
-def build_bot() -> commands.Bot:
+def build_bot(
+    *,
+    voice_leave_grace_seconds: float = VOICE_LEAVE_GRACE_SECONDS,
+) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
     intents.message_content = True
@@ -143,7 +146,8 @@ def build_bot() -> commands.Bot:
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
     voice_sinks: dict[int, VoiceConversationSink] = {}
-    last_auto_reply_by_channel: dict[int, float] = {}
+    listening_channels: dict[int, object] = {}
+    pending_voice_disconnects: dict[int, asyncio.Task[None]] = {}
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
@@ -166,6 +170,12 @@ def build_bot() -> commands.Bot:
                 )
 
         async def close(self) -> None:
+            pending_tasks = list(pending_voice_disconnects.values())
+            pending_voice_disconnects.clear()
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             await voice_output.close()
             await answer_service.close()
             await super().close()
@@ -250,9 +260,18 @@ def build_bot() -> commands.Bot:
             )
             return connected, True
 
-    async def speak_if_connected(guild_id: int | None, text: str) -> bool:
+    async def speak_if_connected(
+        guild_id: int | None,
+        text: str,
+        *,
+        fallback_channel: object | None = None,
+    ) -> bool:
         if guild_id is not None:
-            return await voice_output.enqueue(guild_id, text)
+            return await voice_output.enqueue(
+                guild_id,
+                text,
+                fallback_channel=fallback_channel,
+            )
         return False
 
     async def handle_voice_utterance(guild_id: int, user_id: int, audio_wav: bytes) -> None:
@@ -266,7 +285,15 @@ def build_bot() -> commands.Bot:
             logger.info("Ignored a voice question during the per-user cooldown.")
             return
         if answer:
-            await speak_if_connected(guild_id, answer)
+            guild = bot.get_guild(guild_id)
+            fallback_channel = listening_channels.get(guild_id)
+            if fallback_channel is None and guild is not None:
+                fallback_channel = _announcement_channel(guild)
+            await speak_if_connected(
+                guild_id,
+                answer,
+                fallback_channel=fallback_channel,
+            )
 
     @bot.event
     async def on_ready() -> None:
@@ -377,6 +404,10 @@ def build_bot() -> commands.Bot:
         ):
             guild.voice_client.stop_listening()
         voice_sinks.pop(guild.id, None)
+        listening_channels.pop(guild.id, None)
+        pending = pending_voice_disconnects.pop(guild.id, None)
+        if pending is not None:
+            pending.cancel()
         await guild.voice_client.disconnect(force=True)
         await interaction.response.send_message(
             "Salí de la llamada. Qué silencio tan sospechoso.",
@@ -435,6 +466,7 @@ def build_bot() -> commands.Bot:
             )
             voice_client.listen(sink)
             voice_sinks[guild.id] = sink
+            listening_channels[guild.id] = interaction.channel or _announcement_channel(guild)
         except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
             await interaction.followup.send(
                 "No pude activar la escucha. Revisa permisos de voz del bot.",
@@ -483,6 +515,7 @@ def build_bot() -> commands.Bot:
         if was_listening:
             voice_client.stop_listening()
         voice_sinks.pop(guild.id, None)
+        listening_channels.pop(guild.id, None)
         if was_listening:
             await announce_listening(
                 guild,
@@ -515,11 +548,11 @@ def build_bot() -> commands.Bot:
                 ephemeral=True,
             )
             return
-        if guild.voice_client is None and (
+        if (guild.voice_client is None or not guild.voice_client.is_connected()) and (
             member.voice is None or member.voice.channel is None
         ):
             await interaction.response.send_message(
-                "Entra a voz o usa `/llamar` antes de probar el audio.",
+                "Entra a un canal de voz primero.",
                 ephemeral=True,
             )
             return
@@ -527,7 +560,12 @@ def build_bot() -> commands.Bot:
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             if guild.voice_client is None or not guild.voice_client.is_connected():
-                assert member.voice is not None and member.voice.channel is not None
+                if member.voice is None or member.voice.channel is None:
+                    await interaction.followup.send(
+                        "Entra a un canal de voz primero.",
+                        ephemeral=True,
+                    )
+                    return
                 await join_voice_channel(guild, member.voice.channel)
             voice_client = guild.voice_client
             if voice_client is None or not voice_client.is_connected():
@@ -563,6 +601,13 @@ def build_bot() -> commands.Bot:
             )
             return
 
+        if not answer_service.has_tts_quota():
+            await interaction.followup.send(
+                "Se agotó la cuota diaria de voz TTS por hoy. No puedo reproducir la prueba de audio.",
+                ephemeral=True,
+            )
+            return
+
         queued = await speak_if_connected(
             guild.id,
             "Prueba de audio. Si puedes escucharme, la salida de voz funciona.",
@@ -590,7 +635,7 @@ def build_bot() -> commands.Bot:
             "`/callar`: detiene el procesamiento de audio (Owners).\n"
             "`/probarvoz`: envía una frase corta para revisar si se escucha el bot (Owners).\n"
             "`/ayuda`: muestra esta lista.\n\n"
-            "En `#general` puedo participar ocasionalmente, con límite para no saturar. "
+            "Solo respondo cuando me mencionan o responden a mis mensajes (sin auto-respuesta en `#general`). "
             "El audio solo se procesa mientras `/escuchar` está activo y no se guarda localmente."
         )
         await interaction.response.send_message(
@@ -599,26 +644,81 @@ def build_bot() -> commands.Bot:
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    async def _disconnect_if_no_owners(guild: discord.Guild, channel_id: int) -> None:
+        current_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(voice_leave_grace_seconds)
+            voice_client = guild.voice_client
+            if voice_client is None or not voice_client.is_connected():
+                return
+            current_channel = voice_client.channel
+            if current_channel is None or current_channel.id != channel_id:
+                return
+
+            has_human_owner = any(
+                (not m.bot) and _has_owner_role(m)
+                for m in current_channel.members
+            )
+            if has_human_owner:
+                return
+
+            if (
+                isinstance(voice_client, voice_recv.VoiceRecvClient)
+                and voice_client.is_listening()
+            ):
+                voice_client.stop_listening()
+            voice_sinks.pop(guild.id, None)
+            listening_channels.pop(guild.id, None)
+            await voice_client.disconnect(force=True)
+            logger.info(
+                "Disconnected from voice channel %s in guild %s because no Owners remain.",
+                current_channel.id,
+                guild.id,
+            )
+        except asyncio.CancelledError:
+            return
+        finally:
+            if pending_voice_disconnects.get(guild.id) is current_task:
+                pending_voice_disconnects.pop(guild.id, None)
+
     @bot.event
     async def on_voice_state_update(
         member: discord.Member,
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        if (
-            member.bot
-            or before.channel == after.channel
-            or after.channel is None
-            or not _has_owner_role(member)
-        ):
+        if member.bot or (bot.user is not None and member.id == bot.user.id):
+            return
+        if before.channel == after.channel:
+            return
+        if not _has_owner_role(member):
             return
 
-        try:
-            _, entered = await join_voice_channel(member.guild, after.channel)
-            if entered:
-                await _announce_voice_join(member.guild, member, after.channel)
-        except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
-            logger.warning("Could not auto-join the voice channel for an Owners member.")
+        if after.channel is not None:
+            pending = pending_voice_disconnects.pop(member.guild.id, None)
+            if pending is not None:
+                pending.cancel()
+            try:
+                _, entered = await join_voice_channel(member.guild, after.channel)
+                if entered:
+                    await _announce_voice_join(member.guild, member, after.channel)
+            except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
+                logger.warning("Could not auto-join the voice channel for an Owners member.")
+
+        if before.channel is not None:
+            voice_client = member.guild.voice_client
+            if (
+                voice_client is not None
+                and voice_client.is_connected()
+                and voice_client.channel is not None
+                and voice_client.channel.id == before.channel.id
+            ):
+                previous = pending_voice_disconnects.pop(member.guild.id, None)
+                if previous is not None:
+                    previous.cancel()
+                pending_voice_disconnects[member.guild.id] = asyncio.create_task(
+                    _disconnect_if_no_owners(member.guild, before.channel.id)
+                )
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
@@ -626,30 +726,22 @@ def build_bot() -> commands.Bot:
             return
 
         is_mentioned = bot.user in message.mentions
-        replied_to_bot = (
-            message.reference is not None
-            and isinstance(message.reference.resolved, discord.Message)
-            and message.reference.resolved.author.id == bot.user.id
-        )
-        general_channel = (
-            _announcement_channel(message.guild)
-            if message.guild is not None
-            else None
-        )
-        auto_conversation = (
-            general_channel is not None
-            and message.channel.id == general_channel.id
-            and not is_mentioned
-            and not replied_to_bot
-        )
-        if not is_mentioned and not replied_to_bot and not auto_conversation:
+        replied_to_bot = False
+        if message.reference is not None:
+            resolved = message.reference.resolved
+            if isinstance(resolved, discord.Message):
+                replied_to_bot = resolved.author.id == bot.user.id
+            elif resolved is None and message.reference.message_id is not None:
+                try:
+                    referenced = await message.channel.fetch_message(
+                        message.reference.message_id
+                    )
+                    replied_to_bot = referenced.author.id == bot.user.id
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    replied_to_bot = False
+
+        if not is_mentioned and not replied_to_bot:
             return
-        if auto_conversation:
-            now = time.monotonic()
-            last_reply = last_auto_reply_by_channel.get(message.channel.id, 0.0)
-            if now - last_reply < AUTO_REPLY_COOLDOWN_SECONDS:
-                return
-            last_auto_reply_by_channel[message.channel.id] = now
 
         question = message.content
         if is_mentioned:
@@ -681,7 +773,11 @@ def build_bot() -> commands.Bot:
             allowed_mentions=discord.AllowedMentions.none(),
         )
         if message.guild is not None:
-            await speak_if_connected(message.guild.id, answer)
+            await speak_if_connected(
+                message.guild.id,
+                answer,
+                fallback_channel=message.channel,
+            )
 
     return bot
 
@@ -691,11 +787,20 @@ def main() -> None:
     if not token:
         raise SystemExit("Falta el secreto DISCORD_BOT_TOKEN.")
 
-    bot = build_bot()
+    lock = InstanceLock(token)
     try:
+        lock.acquire()
+    except InstanceLockError as error:
+        raise SystemExit(str(error)) from error
+    lock.install_cleanup_handlers()
+
+    try:
+        bot = build_bot()
         bot.run(token, log_handler=None)
     except discord.PrivilegedIntentsRequired as error:
         raise SystemExit(
             "Discord rechazó el acceso al contenido de mensajes. "
             "Activa Message Content Intent en el Developer Portal y reinicia el bot."
         ) from error
+    finally:
+        lock.release()

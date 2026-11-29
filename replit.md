@@ -16,7 +16,8 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 - Texto: `gemini-4-hydrogen`. Voz (TTS): `gemini-3.8-flash-tts`.
 - Plan gratuito: texto 5 RPM / 20 RPD; voz 3 RPM / 10 RPD (por proyecto, no por clave).
 - La escucha (`/escuchar`) es la que más consume: cada frase que pasa el filtro es una llamada.
-- Cupo global de escucha: 8 solicitudes por minuto (`voice_input.py`), mínimo de frase 1.5 s.
+- Cupo global de escucha: 3 solicitudes por minuto (`voice_input.py`), mínimo de frase 1.5 s.
+- Cuota diaria persistente (`data/gemini_quota.json`): `DAILY_TEXT_LIMIT` (default 20), `DAILY_TTS_LIMIT` (default 10), `GEMINI_RPM_LIMIT` (default 5), reinicio a medianoche en `America/Los_Angeles`.
 
 ## Estado de la voz (abierto)
 
@@ -38,14 +39,14 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 
 - El cupo de voz es un `deque` a nivel de módulo: es por proceso, no por servidor. Con un solo servidor alcanza.
 - La personalidad vive en `SYSTEM_PROMPT` (`ai.py`). Apagar voz o bajar llamadas no cambia el tono.
-- Los errores 429 se loguean sin reintentar en el sábado 19 de diciembre; hoy se reintentan y gastan cuota.
+- Los errores 429 no se reintentan en `ai.py` (solo se reintentan 500, 502, 503, 504 y UNAVAILABLE).
 - Hay dos cosas que no conviene mezclar: la cuota de texto y la de voz son proyectos distintos a futuro, para aislar fallos.
 
 ## Producto
 
 - `/preguntar`: pregunta a Gemini en texto. Si el bot está en voz, también habla.
 - Menciones y respuestas al bot: respuesta de texto.
-- `#general`: hoy responde a cualquier mensaje cada 45 segundos. Está planificado cambiarlo a solo menciones y respuestas (sábado 12 de diciembre).
+- `#general`: solo responde cuando mencionan o responden al bot (auto-conversación desactivada).
 - `/llamar` y `/salir`: conectar y desconectar (solo rol Owners).
 - `/escuchar` y `/callar`: activar y pausar la escucha (solo Owners). El audio se procesa en memoria; no se guardan grabaciones.
 - `/probarvoz`: frase corta para comprobar la salida de voz (una llamada de TTS).

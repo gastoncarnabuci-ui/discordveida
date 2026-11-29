@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "license": "MIT",
   "scripts": {
-    "preinstall": "sh -c 'rm -f package-lock.json yarn.lock; case \"$npm_config_user_agent\" in pnpm/*) ;; *) echo \"Use pnpm instead\" >&2; exit 1 ;; esac'",
-    "build": "pnpm run typecheck && pnpm -r --if-present run build",
-    "typecheck:libs": "tsc --build",
-    "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck"
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node --check server.mjs && python3 -B -m py_compile src/discord_bot/__main__.py src/discord_bot/ai.py src/discord_bot/bot.py src/discord_bot/instance_lock.py src/discord_bot/quota.py src/discord_bot/voice.py src/discord_bot/voice_input.py tests/test_quota_and_lock.py tests/test_voice_conversation.py",
+    "lint": "node --check server.mjs && python3 -B -m unittest tests/test_quota_and_lock.py -v"
   },
   "private": true,
   "dependencies": {
