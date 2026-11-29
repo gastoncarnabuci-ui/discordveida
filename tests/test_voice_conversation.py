@@ -402,6 +402,236 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wav[:4], b"RIFF")
         self.assertEqual(wav[8:12], b"WAVE")
 
+    async def test_dave_020_transitions_make_session_ready_and_decoder_decrypts(self) -> None:
+        import struct
+        from discord_bot import dave_voice
+
+        class FakeDaveSession020:
+            def __init__(self, version: int, user_id: int, channel_id: int) -> None:
+                self.protocol_version = version
+                self.user_id = user_id
+                self.channel_id = channel_id
+                self.ready = False
+                self.can_encrypt = False
+                self.passthrough_calls: list[tuple[bool, int | None]] = []
+                self.prepared: list[tuple[int, int]] = []
+                self.executed: list[int] = []
+                self.welcome_rosters: list[list[int] | None] = []
+                self.decryptors_ready = False
+
+            def reinit(self, version: int, user_id: int, channel_id: int) -> None:
+                self.protocol_version = version
+                self.ready = False
+                self.decryptors_ready = False
+
+            def reset(self) -> None:
+                self.ready = False
+                self.decryptors_ready = False
+
+            def get_serialized_key_package(self) -> bytes:
+                return b"keypkg"
+
+            def set_external_sender(self, data: bytes) -> None:
+                return None
+
+            def process_welcome(self, data: bytes, recognized_user_ids: list[int] | None = None) -> None:
+                self.welcome_rosters.append(recognized_user_ids)
+
+            def process_commit(self, data: bytes) -> bool:
+                return data != b"ignored"
+
+            def prepare_transition(self, transition_id: int, protocol_version: int) -> None:
+                self.prepared.append((transition_id, protocol_version))
+                self.ready = True
+                self.decryptors_ready = True
+
+            def execute_transition(self, transition_id: int) -> bool:
+                self.executed.append(transition_id)
+                self.can_encrypt = True
+                return True
+
+            def can_passthrough(self, user_id: int) -> bool:
+                return self.decryptors_ready
+
+            def set_passthrough_mode(self, enabled: bool, expiry: int | None = None) -> None:
+                self.passthrough_calls.append((enabled, expiry))
+
+            def decrypt(self, user_id: int, media_type: object, payload: bytes) -> bytes:
+                return b"decrypted:" + payload
+
+        sent_binary: list[tuple[int, bytes]] = []
+        sent_ready: list[int] = []
+
+        state = SimpleNamespace(
+            dave_session=FakeDaveSession020(1, 999, 777),
+            dave_protocol_version=1,
+            dave_pending_transitions={},
+            dave_downgraded=False,
+            connected_user_ids=set(),
+            user=SimpleNamespace(id=999),
+            voice_client=SimpleNamespace(channel=SimpleNamespace(id=777, members=[])),
+        )
+        state._execute_transition = dave_voice.DaveVoiceConnectionState._execute_transition.__get__(state)
+        state._recover_from_invalid_commit = AsyncMock()
+
+        ws = SimpleNamespace(
+            seq_ack=-1,
+            _connection=state,
+            _hook=AsyncMock(),
+            send_binary=AsyncMock(side_effect=lambda op, data: sent_binary.append((op, data))),
+            send_transition_ready=AsyncMock(side_effect=lambda tid: sent_ready.append(tid)),
+            CLIENTS_CONNECT=11,
+            CLIENT_CONNECT=12,
+            CLIENT_DISCONNECT=13,
+            SESSION_DESCRIPTION=4,
+            DAVE_PREPARE_TRANSITION=21,
+            MLS_EXTERNAL_SENDER=25,
+            MLS_PROPOSALS=27,
+            MLS_COMMIT_WELCOME=28,
+            MLS_ANNOUNCE_COMMIT_TRANSITION=29,
+            MLS_WELCOME=30,
+        )
+
+        # 1) CLIENTS_CONNECT populates connected_user_ids
+        await dave_voice.DaveVoiceWebSocket.received_message(
+            ws, {"op": 11, "d": {"user_ids": ["1216940894733992000"]}}
+        )
+        self.assertEqual(state.connected_user_ids, {1216940894733992000})
+
+        # 2) MLS_WELCOME passes recognized_user_ids and calls prepare_transition -> ready=True
+        welcome_frame = struct.pack(">HBH", 1, 30, 42) + b"welcome-bytes"
+        await dave_voice.DaveVoiceWebSocket.received_binary_message(ws, welcome_frame)
+        self.assertEqual(
+            state.dave_session.welcome_rosters,
+            [[999, 1216940894733992000]],
+        )
+        self.assertEqual(state.dave_session.prepared, [(42, 1)])
+        self.assertTrue(state.dave_session.ready)
+        self.assertEqual(sent_ready, [42])
+
+        # 3) Execute transition
+        await state._execute_transition(42)
+        self.assertEqual(state.dave_session.executed, [42])
+        self.assertTrue(state.dave_session.can_encrypt)
+
+        # 4) Ignored commit returns without failing or calling _recover_from_invalid_commit
+        ignored_commit = struct.pack(">HBH", 2, 29, 43) + b"ignored"
+        await dave_voice.DaveVoiceWebSocket.received_binary_message(ws, ignored_commit)
+        state._recover_from_invalid_commit.assert_not_awaited()
+
+        # 5) DavePacketDecoder calls decrypt() even when can_passthrough is True and does not set passthrough
+        member = SimpleNamespace(id=1216940894733992000)
+        fake_vc = SimpleNamespace(
+            _connection=state,
+            guild=SimpleNamespace(get_member=lambda uid: member if uid == member.id else None),
+            client=SimpleNamespace(get_user=lambda uid: None),
+            _get_id_from_ssrc=lambda ssrc: member.id,
+        )
+        fake_sink = SimpleNamespace(voice_client=fake_vc, wants_opus=lambda: True)
+        fake_router = SimpleNamespace(sink=fake_sink)
+
+        with (
+            patch.object(dave_voice, "has_dave", True),
+            patch.object(dave_voice, "MediaType", SimpleNamespace(audio="audio")),
+            patch.object(
+                dave_voice,
+                "VoiceData",
+                lambda pkt, src, pcm=b"": SimpleNamespace(packet=pkt, source=src, pcm=pcm),
+            ),
+        ):
+            decoder = dave_voice.DavePacketDecoder(fake_router, 1234)
+            decoder._get_cached_member = lambda: member
+            decoder._decode_packet = lambda pkt: (pkt, b"pcm")
+            decoder._drop_packet = lambda pkt, warn_dave=False: SimpleNamespace(
+                packet=pkt, source=None, pcm=b""
+            )
+
+            # _sync_dave_session must NOT inject set_passthrough_mode(True, 10)
+            self.assertEqual(state.dave_session.passthrough_calls, [])
+
+            # When ready=True & passthrough=True, decrypt() still runs!
+            pkt = SimpleNamespace(
+                sequence=1,
+                timestamp=960,
+                decrypted_data=b"cipher",
+                is_silence=lambda: False,
+            )
+            out = decoder._process_packet(pkt)
+            self.assertEqual(out.source, member)
+            self.assertEqual(out.packet.decrypted_data, b"decrypted:cipher")
+
+            # When ready=False & passthrough=False during warmup, packet drops cleanly without spam
+            state.dave_session.ready = False
+            state.dave_session.decryptors_ready = False
+            pkt2 = SimpleNamespace(
+                sequence=2,
+                timestamp=1920,
+                decrypted_data=b"early",
+                is_silence=lambda: False,
+            )
+            out2 = decoder._process_packet(pkt2)
+            self.assertIsNone(out2.source)
+            self.assertFalse(decoder._dave_drop_warned)
+
+    async def test_voice_state_monitor_logs_state_changes_without_secrets(self) -> None:
+        from discord_bot.voice_state_monitor import (
+            capture_voice_client_snapshot,
+            watch_voice_client_state,
+        )
+
+        secret_sentinel = [11, 22, 33, 44]
+        conn = SimpleNamespace(
+            state=SimpleNamespace(name="websocket_connected"),
+            dave_protocol_version=1,
+            dave_downgraded=False,
+            dave_pending_transitions={1: 1},
+            connected_user_ids={101},
+            dave_session=None,
+            secret_key=secret_sentinel,
+            ws=object(),
+        )
+        vc = SimpleNamespace(
+            guild=SimpleNamespace(id=555),
+            channel=SimpleNamespace(id=777),
+            _connection=conn,
+            is_connected=lambda: True,
+            is_listening=lambda: False,
+        )
+
+        snap_before = capture_voice_client_snapshot(vc)
+        self.assertTrue(snap_before.session_is_none)
+        self.assertFalse(snap_before.session_ready)
+        self.assertTrue(snap_before.has_secret_key)
+
+        async def mutate_state() -> None:
+            await asyncio.sleep(0.03)
+            conn.state = SimpleNamespace(name="connected")
+            conn.dave_session = SimpleNamespace(
+                ready=True,
+                can_encrypt=True,
+                status="ACTIVE",
+                epoch=1,
+            )
+            conn.dave_pending_transitions = {}
+            await asyncio.sleep(0.04)
+
+        stop_event = asyncio.Event()
+        with self.assertLogs("discord_bot.voice_state_monitor", level="INFO") as captured:
+            mutator = asyncio.create_task(mutate_state())
+            monitor = asyncio.create_task(
+                watch_voice_client_state(vc, interval=0.015, duration=0.3, stop_event=stop_event)
+            )
+            await mutator
+            stop_event.set()
+            await monitor
+
+        joined = "\n".join(captured.output)
+        self.assertIn("event=monitor_start", joined)
+        self.assertIn("event=poll_change", joined)
+        self.assertIn("session_is_none:True->False", joined)
+        self.assertIn("session_ready:False->True", joined)
+        self.assertNotIn("33, 44", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

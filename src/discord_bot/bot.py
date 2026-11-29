@@ -12,9 +12,11 @@ from discord.ext import commands, voice_recv
 from discord.http import Route
 
 from .ai import AnswerService, UserCooldown
+from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
+from .voice_state_monitor import log_voice_client_state, start_voice_client_monitor
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -148,6 +150,7 @@ def build_bot(
     voice_sinks: dict[int, VoiceConversationSink] = {}
     listening_channels: dict[int, object] = {}
     pending_voice_disconnects: dict[int, asyncio.Task[None]] = {}
+    voice_state_monitors: dict[int, asyncio.Task[None]] = {}
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
@@ -172,10 +175,13 @@ def build_bot(
         async def close(self) -> None:
             pending_tasks = list(pending_voice_disconnects.values())
             pending_voice_disconnects.clear()
-            for task in pending_tasks:
+            monitor_tasks = list(voice_state_monitors.values())
+            voice_state_monitors.clear()
+            for task in [*pending_tasks, *monitor_tasks]:
                 task.cancel()
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            all_tasks = [*pending_tasks, *monitor_tasks]
+            if all_tasks:
+                await asyncio.gather(*all_tasks, return_exceptions=True)
             await voice_output.close()
             await answer_service.close()
             await super().close()
@@ -256,8 +262,15 @@ def build_bot(
                 timeout=30.0,
                 reconnect=True,
                 self_deaf=False,
-                cls=voice_recv.VoiceRecvClient,
+                cls=DaveVoiceRecvClient,
             )
+            log_voice_client_state(connected, event="join_voice_channel:connected")
+            previous_monitor = voice_state_monitors.pop(guild.id, None)
+            if previous_monitor is not None:
+                previous_monitor.cancel()
+            monitor_task = start_voice_client_monitor(connected)
+            if monitor_task is not None:
+                voice_state_monitors[guild.id] = monitor_task
             return connected, True
 
     async def speak_if_connected(
@@ -408,6 +421,9 @@ def build_bot(
         pending = pending_voice_disconnects.pop(guild.id, None)
         if pending is not None:
             pending.cancel()
+        monitor_task = voice_state_monitors.pop(guild.id, None)
+        if monitor_task is not None:
+            monitor_task.cancel()
         await guild.voice_client.disconnect(force=True)
         await interaction.response.send_message(
             "Salí de la llamada. Qué silencio tan sospechoso.",
@@ -454,6 +470,10 @@ def build_bot(
                     ephemeral=True,
                 )
                 return
+
+            wait_ready = getattr(voice_client, "wait_until_dave_ready", None)
+            if callable(wait_ready):
+                await wait_ready(timeout=2.5)
 
             sink = VoiceConversationSink(
                 bot,
@@ -669,6 +689,9 @@ def build_bot(
                 voice_client.stop_listening()
             voice_sinks.pop(guild.id, None)
             listening_channels.pop(guild.id, None)
+            monitor_task = voice_state_monitors.pop(guild.id, None)
+            if monitor_task is not None:
+                monitor_task.cancel()
             await voice_client.disconnect(force=True)
             logger.info(
                 "Disconnected from voice channel %s in guild %s because no Owners remain.",
