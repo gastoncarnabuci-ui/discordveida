@@ -161,7 +161,14 @@ class AnswerService:
                 await asyncio.sleep(0.75 * (attempt + 1))
         raise RuntimeError("Gemini request retries were exhausted.")
 
-    async def answer(self, user_id: int, channel_id: int, question: str) -> str:
+    async def answer(
+        self,
+        user_id: int,
+        channel_id: int,
+        question: str,
+        *,
+        user_name: str | None = None,
+    ) -> str:
         question = question.strip()
         if not question:
             return "No recibí ninguna pregunta. Mi capacidad de leer mentes sigue en mantenimiento."
@@ -188,10 +195,12 @@ class AnswerService:
                 )
                 for message in history
             ]
+            clean_user = (user_name or "").strip()
+            prompt_text = f"[Usuario: {clean_user}]\n{question}" if clean_user else question
             contents.append(
                 types.Content(
                     role="user",
-                    parts=[types.Part.from_text(text=question)],
+                    parts=[types.Part.from_text(text=prompt_text)],
                 )
             )
 
@@ -256,6 +265,8 @@ class AnswerService:
         user_id: int,
         channel_id: int,
         audio_wav: bytes,
+        *,
+        user_name: str | None = None,
     ) -> str:
         """Understand one short voice utterance and answer it in one Gemini call."""
         if not audio_wav:
@@ -280,17 +291,19 @@ class AnswerService:
                 )
                 for message in history
             ]
+            clean_user = (user_name or "").strip()
+            audio_prompt = (
+                "Escucha el audio en español. Devuelve su transcripción "
+                "breve y responde a lo que dijo. No inventes palabras si "
+                "no se entiende. Responde en el mismo idioma."
+            )
+            if clean_user:
+                audio_prompt = f"[Usuario que habla: {clean_user}]\n{audio_prompt}"
             contents.append(
                 types.Content(
                     role="user",
                     parts=[
-                        types.Part.from_text(
-                            text=(
-                                "Escucha el audio en español. Devuelve su transcripción "
-                                "breve y responde a lo que dijo. No inventes palabras si "
-                                "no se entiende. Responde en el mismo idioma."
-                            )
-                        ),
+                        types.Part.from_text(text=audio_prompt),
                         types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"),
                     ],
                 )

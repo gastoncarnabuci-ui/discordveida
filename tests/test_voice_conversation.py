@@ -960,6 +960,280 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("verdict=stream_reached_sink", joined)
         self.assertIn("verdict=dropped_before_sink_by_dave", joined)
 
+    def test_voice_packet_diagnostics_persists_dashboard_json(self) -> None:
+        import json
+        from discord_bot.voice_packet_diag import VoicePacketDiagnostics
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            diag_file = Path(tmp_dir) / "voice_diagnostics.json"
+            diag = VoicePacketDiagnostics(report_interval_seconds=0.0, persist_path=diag_file)
+            diag.record_dave_state(
+                {
+                    "guild_id": 10,
+                    "channel_id": 20,
+                    "connected": True,
+                    "listening": True,
+                    "conn_state": "connected",
+                    "dave_protocol_version": 1,
+                    "dave_downgraded": False,
+                    "pending_transitions": [],
+                    "connected_user_count": 2,
+                    "session_is_none": False,
+                    "session_ready": True,
+                    "session_can_encrypt": True,
+                    "session_status": "ACTIVE",
+                    "session_epoch": "1",
+                    "has_secret_key": True,
+                    "has_ws": True,
+                },
+                event="execute_transition:1",
+            )
+            diag.record_raw_window(
+                guild_id=10,
+                window_seconds=30.0,
+                final=False,
+                sink_packets=4,
+                sink_pcm_bytes=15360,
+                raw_decrypted_payload_bytes=200,
+                user_none_packets=0,
+                users=[99],
+                dave_decrypted_delta=4,
+                dave_drops_delta=0,
+                dave_drops_total={},
+                verdict="stream_reached_sink",
+            )
+            self.assertTrue(diag_file.exists())
+            saved = json.loads(diag_file.read_text(encoding="utf-8"))
+            self.assertTrue(saved["decryption_status"]["session_ready"])
+            self.assertEqual(saved["windows"][0]["verdict"], "stream_reached_sink")
+            self.assertGreaterEqual(len(saved["events"]), 2)
+
+    async def test_reaction_service_uses_decisions_api_natural_language_and_flash_lite_fallback(self) -> None:
+        from discord_bot.reactions import DECISIONS_ENDPOINT, NATURAL_LANGUAGE_ENDPOINT, MessageReactionService
+
+        calls: list[tuple[str, dict[str, str], dict[str, object]]] = []
+        mono = 100.0
+
+        async def fake_request(
+            url: str,
+            headers: dict[str, str],
+            payload: dict[str, object],
+        ) -> tuple[int, dict[str, object]]:
+            calls.append((url, headers, payload))
+            if url == DECISIONS_ENDPOINT:
+                return (
+                    200,
+                    {
+                        "answers": {
+                            "should_react": {"type": "noul", "noul": 0.91, "confidence": 0.91},
+                            "reaction": {"type": "choice", "choice": "funny", "confidence": 0.82},
+                        }
+                    },
+                )
+            if url == NATURAL_LANGUAGE_ENDPOINT:
+                return (200, {"documentSentiment": {"score": 0.85, "magnitude": 1.1}})
+            return (200, {"candidates": [{"content": {"parts": [{"text": '{"react": true, "emoji": "🎉"}'}]}}]})
+
+        decisions_svc = MessageReactionService(
+            api_key="react-key-1",
+            cooldown_seconds=5.0,
+            request_fn=fake_request,
+            monotonic_fn=lambda: mono,
+        )
+        emoji = await decisions_svc.choose_reaction(123, "Qué buen chiste tiraste recién jajaja")
+        self.assertEqual(emoji, "😂")
+        self.assertEqual(calls[0][0], DECISIONS_ENDPOINT)
+        self.assertEqual(calls[0][1]["x-goog-api-key"], "react-key-1")
+
+        # Cooldown blocks immediate second reaction in same channel
+        self.assertIsNone(await decisions_svc.choose_reaction(123, "Otro mensaje seguido"))
+
+        # Google Cloud Natural Language API with dedicated GOOGLE_LANGUAGE_API_KEY
+        nl_svc = MessageReactionService(
+            language_api_key="nl-key-2",
+            cooldown_seconds=0.0,
+            request_fn=fake_request,
+            monotonic_fn=lambda: mono,
+        )
+        self.assertEqual(nl_svc.active_provider(), "natural_language")
+        nl_emoji = await nl_svc.choose_reaction(456, "Me encantó cómo quedó el bot")
+        self.assertEqual(nl_emoji, "💜")
+        self.assertEqual(calls[1][0], NATURAL_LANGUAGE_ENDPOINT)
+        self.assertEqual(calls[1][1]["x-goog-api-key"], "nl-key-2")
+
+        # Decisions 404 gracefully falls back to gemini-3.1-flash-lite
+        async def fallback_request(
+            url: str,
+            headers: dict[str, str],
+            payload: dict[str, object],
+        ) -> tuple[int, dict[str, object]]:
+            if url == DECISIONS_ENDPOINT:
+                return 404, {"error": {"code": 404}}
+            return (
+                200,
+                {"candidates": [{"content": {"parts": [{"text": '{"react": true, "emoji": "🎉"}'}]}}]},
+            )
+
+        fb_svc = MessageReactionService(
+            api_key="react-key-3",
+            cooldown_seconds=0.0,
+            request_fn=fallback_request,
+            monotonic_fn=lambda: mono,
+        )
+        self.assertEqual(await fb_svc.choose_reaction(789, "Ganamos el torneo hoy!"), "🎉")
+        self.assertEqual(fb_svc.active_provider(), "flash_lite")
+
+    async def test_bot_reacts_with_secondary_google_api_and_addresses_user_every_reply(self) -> None:
+        from discord_bot.reactions import MessageReactionService
+
+        async def mock_react_request(url: str, headers: dict[str, str], payload: dict[str, object]):
+            return (
+                200,
+                {
+                    "answers": {
+                        "should_react": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+                        "reaction": {"type": "choice", "choice": "agree", "confidence": 0.8},
+                    }
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            answer_service = AnswerService(quota_tracker=_make_temp_tracker(tmp_dir))
+            fake_client = FakeClient()
+            answer_service._client = fake_client  # type: ignore[assignment]
+            reaction_service = MessageReactionService(
+                api_key="separate-google-key",
+                cooldown_seconds=0.0,
+                request_fn=mock_react_request,
+            )
+
+            with (
+                patch("discord.opus.is_loaded", return_value=True),
+                patch("discord.opus.load_opus"),
+            ):
+                bot = build_bot(
+                    answer_service=answer_service,
+                    reaction_service=reaction_service,
+                )
+            self.addAsyncCleanup(bot.close)
+
+            bot_user = SimpleNamespace(id=1, name="VeidaBot")
+            author = SimpleNamespace(id=50, bot=False, display_name="Gaston", name="gaston_ui")
+            channel = SimpleNamespace(
+                id=999,
+                name="general",
+                send=AsyncMock(),
+                typing=lambda: AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock()),
+            )
+            guild = SimpleNamespace(id=77, text_channels=[channel], voice_client=None)
+
+            # 1) Normal message in #general -> reacts with emoji via Google API without replying
+            general_msg = SimpleNamespace(
+                author=author,
+                mentions=[],
+                reference=None,
+                guild=guild,
+                channel=channel,
+                content="Qué gran día para programar",
+                reply=AsyncMock(),
+                add_reaction=AsyncMock(),
+            )
+            with patch.object(type(bot), "user", new_callable=PropertyMock, return_value=bot_user):
+                await bot.on_message(general_msg)
+                await asyncio.sleep(0.05)
+
+            general_msg.reply.assert_not_awaited()
+            general_msg.add_reaction.assert_awaited_once_with("👍")
+
+            # 2) Direct mention -> replies addressing the user's name
+            mention_msg = SimpleNamespace(
+                author=author,
+                mentions=[bot_user],
+                reference=None,
+                guild=guild,
+                channel=channel,
+                content="<@1> ¿Cómo estás?",
+                reply=AsyncMock(),
+                add_reaction=AsyncMock(),
+            )
+            with patch.object(type(bot), "user", new_callable=PropertyMock, return_value=bot_user):
+                await bot.on_message(mention_msg)
+                await asyncio.sleep(0.05)
+
+            mention_msg.reply.assert_awaited_once()
+            replied_text = mention_msg.reply.await_args.args[0]
+            self.assertTrue(replied_text.startswith("Gaston, "), replied_text)
+
+            # 3) /preguntar -> replies addressing the user's name
+            answer_service._last_request.clear()
+            preguntar_cmd = next(c for c in bot.tree.get_commands() if c.name == "preguntar")
+            interaction = SimpleNamespace(
+                guild_id=None,
+                channel_id=999,
+                user=author,
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            await preguntar_cmd.callback(interaction, "¿Qué hora es?")  # type: ignore[arg-type]
+            slash_text = interaction.followup.send.await_args.args[0]
+            self.assertTrue(slash_text.startswith("Gaston, "), slash_text)
+
+            # 4) Voice utterance via /escuchar -> queues TTS reply addressing the speaker's name
+            answer_service._last_request.clear()
+            escuchar_cmd = next(c for c in bot.tree.get_commands() if c.name == "escuchar")
+            owner_role = SimpleNamespace(id=1, name="Owners:purple_heart:")
+
+            class FakeVoiceClient(voice_recv.VoiceRecvClient):
+                def __init__(self, voice_ch: object) -> None:
+                    self.channel = voice_ch
+                    self.captured_sink = None
+                    self.wait_until_dave_ready = AsyncMock(return_value=True)
+
+                def listen(self, sink: object) -> None:
+                    self.captured_sink = sink
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def is_listening(self) -> bool:
+                    return False
+
+            voice_ch = SimpleNamespace(id=888, mention="<#888>")
+            vc = FakeVoiceClient(voice_ch)
+            voice_guild = SimpleNamespace(
+                id=77,
+                voice_client=vc,
+                me=None,
+                text_channels=[channel],
+                get_member=lambda uid: author if uid == author.id else None,
+            )
+            owner = MagicMock(spec=discord.Member)
+            owner.display_name = "Gaston"
+            owner.roles = [owner_role]
+            owner.voice = SimpleNamespace(channel=voice_ch)
+            voice_interaction = SimpleNamespace(
+                guild=voice_guild,
+                guild_id=voice_guild.id,
+                channel=channel,
+                user=owner,
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            with (
+                patch.object(type(bot), "get_guild", return_value=voice_guild),
+                patch.object(VoiceOutput, "enqueue", new=AsyncMock(return_value=True)) as mock_enqueue,
+            ):
+                await escuchar_cmd.callback(voice_interaction)  # type: ignore[arg-type]
+                mock_enqueue.reset_mock()
+                assert vc.captured_sink is not None
+                await vc.captured_sink._on_utterance(author.id, b"RIFFfakewav")
+                vc.captured_sink.cleanup()
+                await asyncio.sleep(0)
+
+            mock_enqueue.assert_awaited_once()
+            spoken_text = mock_enqueue.await_args.args[1]
+            self.assertTrue(spoken_text.startswith("Gaston, "), spoken_text)
+
 
 if __name__ == "__main__":
     unittest.main()

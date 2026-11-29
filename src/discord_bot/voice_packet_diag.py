@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 from array import array
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("discord_bot.voice_packet_diag")
 
 DEFAULT_REPORT_INTERVAL_SECONDS = 2.0
+DEFAULT_DIAG_FILE = "data/voice_diagnostics.json"
+DEFAULT_PERSIST_INTERVAL_SECONDS = 1.0
 
 
 def is_voice_packet_diag_enabled() -> bool:
@@ -106,10 +113,22 @@ class _StreamDiagState:
 class VoicePacketDiagnostics:
     """Thread-safe diagnostic tracker for DAVE decryption drops and voice_input PCM frames."""
 
-    def __init__(self, *, report_interval_seconds: float = DEFAULT_REPORT_INTERVAL_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        report_interval_seconds: float = DEFAULT_REPORT_INTERVAL_SECONDS,
+        persist_path: Path | str | None = None,
+        auto_persist: bool = False,
+    ) -> None:
         self._report_interval = report_interval_seconds
+        self._persist_path = Path(persist_path) if persist_path is not None else None
+        self._auto_persist = auto_persist
         self._lock = threading.Lock()
         self._streams: dict[tuple[int | None, int | None], _StreamDiagState] = {}
+        self._events: deque[dict[str, Any]] = deque(maxlen=200)
+        self._raw_windows: deque[dict[str, Any]] = deque(maxlen=50)
+        self._latest_dave_state: dict[str, Any] | None = None
+        self._last_persist_at = 0.0
 
     def _get_state(self, guild_id: int | None, user_id: int | None) -> _StreamDiagState:
         key = (guild_id, user_id)
@@ -118,6 +137,91 @@ class VoicePacketDiagnostics:
             state = _StreamDiagState()
             self._streams[key] = state
         return state
+
+    @staticmethod
+    def _utc_iso() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+    def _append_event_locked(
+        self,
+        *,
+        level: str,
+        category: str,
+        guild_id: int | None,
+        user_id: int | None,
+        stage: str,
+        state: _StreamDiagState | None = None,
+        verdict: str | None = None,
+        detail: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "timestamp": self._utc_iso(),
+            "level": level,
+            "category": category,
+            "guild_id": str(guild_id) if guild_id is not None else None,
+            "user_id": str(user_id) if user_id is not None else None,
+            "stage": stage,
+            "verdict": verdict,
+            "detail": detail,
+        }
+        if state is not None:
+            entry.update(
+                {
+                    "dave_decrypted": state.dave_decrypted_packets,
+                    "dave_passthrough": state.dave_passthrough_packets,
+                    "dave_drops": dict(state.dave_dropped_packets),
+                    "sink_total": state.sink_packets_total,
+                    "sink_valid_audio": state.sink_packets_valid_audio,
+                    "sink_silent": state.sink_packets_silent,
+                    "sink_invalid": state.sink_packets_invalid,
+                    "last_peak": state.last_peak_abs,
+                    "last_rms": state.last_rms,
+                }
+            )
+        if extra:
+            entry.update(extra)
+        self._events.append(entry)
+
+    def _resolve_persist_path(self) -> Path | None:
+        if self._persist_path is not None:
+            return self._persist_path
+        if not self._auto_persist:
+            return None
+        if os.getenv("VOICE_DIAG_PERSIST", "1").strip().casefold() in {"0", "false", "no", "off"}:
+            return None
+        if "unittest" in sys.modules:
+            return None
+        return Path(os.getenv("VOICE_DIAG_FILE", DEFAULT_DIAG_FILE))
+
+    def _maybe_persist(self, *, force: bool = False) -> None:
+        target = self._resolve_persist_path()
+        if target is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_persist_at) < DEFAULT_PERSIST_INTERVAL_SECONDS:
+            return
+        self._last_persist_at = now
+        payload = self.export_dashboard_payload()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".voice_diag_",
+                suffix=".tmp",
+                dir=str(target.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                os.replace(tmp_name, target)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError as error:
+            logger.debug("Could not persist voice diagnostics snapshot: %s", error)
 
     @staticmethod
     def _format_summary(
@@ -153,6 +257,15 @@ class VoicePacketDiagnostics:
         if now - state.last_report_at < self._report_interval:
             return
         state.last_report_at = now
+        self._append_event_locked(
+            level="INFO",
+            category="packet",
+            guild_id=guild_id,
+            user_id=user_id,
+            stage="periodic_summary",
+            state=state,
+            detail=trigger,
+        )
         summary = self._format_summary(guild_id, user_id, state, f"trigger={trigger}")
         logger.info("TEMP_VOICE_DIAG %s", summary)
 
@@ -181,6 +294,7 @@ class VoicePacketDiagnostics:
                 now,
                 trigger=f"dave_ok(bytes={payload_len},passthrough={passthrough})",
             )
+        self._maybe_persist()
 
     def record_dave_drop(
         self,
@@ -202,6 +316,22 @@ class VoicePacketDiagnostics:
             if first_seen:
                 state.logged_drop_reasons.add(reason)
                 state.last_report_at = now
+                self._append_event_locked(
+                    level="WARNING",
+                    category="dave_drop",
+                    guild_id=guild_id,
+                    user_id=user_id,
+                    stage="dave_drop",
+                    state=state,
+                    verdict="dropped_before_sink_by_dave",
+                    detail=f"reason={reason} session_is_none={session_is_none} ready={ready} dave_v={protocol_version}",
+                    extra={
+                        "reason": reason,
+                        "session_is_none": session_is_none,
+                        "ready": ready,
+                        "dave_protocol_version": protocol_version,
+                    },
+                )
                 summary = self._format_summary(
                     guild_id,
                     user_id,
@@ -216,6 +346,22 @@ class VoicePacketDiagnostics:
                 summary = ""
                 if now - state.last_report_at >= self._report_interval:
                     state.last_report_at = now
+                    self._append_event_locked(
+                        level="WARNING",
+                        category="dave_drop",
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        stage="dave_drop_summary",
+                        state=state,
+                        verdict="dropped_before_sink_by_dave",
+                        detail=f"reason={reason} session_is_none={session_is_none} ready={ready} dave_v={protocol_version}",
+                        extra={
+                            "reason": reason,
+                            "session_is_none": session_is_none,
+                            "ready": ready,
+                            "dave_protocol_version": protocol_version,
+                        },
+                    )
                     summary = self._format_summary(
                         guild_id,
                         user_id,
@@ -228,6 +374,7 @@ class VoicePacketDiagnostics:
                     )
         if summary:
             logger.warning("TEMP_VOICE_DIAG %s", summary)
+        self._maybe_persist(force=first_seen)
 
     def record_sink_packet(
         self,
@@ -251,6 +398,15 @@ class VoicePacketDiagnostics:
                 if not state.logged_invalid_warning:
                     state.logged_invalid_warning = True
                     state.last_report_at = now
+                    self._append_event_locked(
+                        level="WARNING",
+                        category="sink",
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        stage="sink_invalid_pcm",
+                        state=state,
+                        detail=f"bytes={inspection.byte_len}",
+                    )
                     immediate_warning = self._format_summary(
                         guild_id,
                         user_id,
@@ -262,6 +418,15 @@ class VoicePacketDiagnostics:
                 if not state.logged_silent_warning and state.sink_packets_valid_audio == 0:
                     state.logged_silent_warning = True
                     state.last_report_at = now
+                    self._append_event_locked(
+                        level="WARNING",
+                        category="sink",
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        stage="sink_silence_only",
+                        state=state,
+                        detail=f"bytes={inspection.byte_len}",
+                    )
                     immediate_warning = self._format_summary(
                         guild_id,
                         user_id,
@@ -275,6 +440,15 @@ class VoicePacketDiagnostics:
 
             if not immediate_warning and now - state.last_report_at >= self._report_interval:
                 state.last_report_at = now
+                self._append_event_locked(
+                    level="INFO",
+                    category="sink",
+                    guild_id=guild_id,
+                    user_id=user_id,
+                    stage="sink_receive",
+                    state=state,
+                    detail=f"valid_audio={inspection.is_valid_audio} frame_bytes={inspection.byte_len}",
+                )
                 periodic_info = self._format_summary(
                     guild_id,
                     user_id,
@@ -289,6 +463,7 @@ class VoicePacketDiagnostics:
             logger.warning("TEMP_VOICE_DIAG %s", immediate_warning)
         elif periodic_info:
             logger.info("TEMP_VOICE_DIAG %s", periodic_info)
+        self._maybe_persist()
         return inspection
 
     def record_sink_barge_in_drop(self, guild_id: int | None, user_id: int | None) -> None:
@@ -305,6 +480,7 @@ class VoicePacketDiagnostics:
                 now,
                 trigger="sink_ignored_while_playing",
             )
+        self._maybe_persist()
 
     def record_utterance_stage(
         self,
@@ -334,9 +510,110 @@ class VoicePacketDiagnostics:
                 )
             if detail:
                 parts.append(detail)
+            self._append_event_locked(
+                level=logging.getLevelName(level),
+                category="pipeline",
+                guild_id=guild_id,
+                user_id=user_id,
+                stage=stage,
+                state=state,
+                detail=" ".join(parts[1:]),
+            )
             summary = self._format_summary(guild_id, user_id, state, " ".join(parts))
         logger.log(level, "TEMP_VOICE_DIAG %s", summary)
+        self._maybe_persist(force=True)
         return inspection
+
+    def record_raw_window(
+        self,
+        *,
+        guild_id: int | None,
+        window_seconds: float,
+        final: bool,
+        sink_packets: int,
+        sink_pcm_bytes: int,
+        raw_decrypted_payload_bytes: int,
+        user_none_packets: int,
+        users: list[int],
+        dave_decrypted_delta: int,
+        dave_drops_delta: int,
+        dave_drops_total: dict[str, int],
+        verdict: str,
+    ) -> None:
+        if not is_voice_packet_diag_enabled():
+            return
+        with self._lock:
+            entry = {
+                "timestamp": self._utc_iso(),
+                "guild_id": str(guild_id) if guild_id is not None else None,
+                "window_s": window_seconds,
+                "final": final,
+                "sink_packets": sink_packets,
+                "sink_pcm_bytes": sink_pcm_bytes,
+                "raw_decrypted_payload_bytes": raw_decrypted_payload_bytes,
+                "user_none_packets": user_none_packets,
+                "users": [str(u) for u in users],
+                "dave_decrypted_delta": dave_decrypted_delta,
+                "dave_drops_delta": dave_drops_delta,
+                "dave_drops_total": dict(dave_drops_total),
+                "verdict": verdict,
+            }
+            self._raw_windows.append(entry)
+            self._append_event_locked(
+                level="WARNING" if verdict == "dropped_before_sink_by_dave" else "INFO",
+                category="window",
+                guild_id=guild_id,
+                user_id=users[0] if len(users) == 1 else None,
+                stage="raw_packet_window",
+                verdict=verdict,
+                detail=(
+                    f"window_s={window_seconds:.1f} sink_packets={sink_packets} "
+                    f"sink_pcm_bytes={sink_pcm_bytes} payload_bytes={raw_decrypted_payload_bytes} "
+                    f"dave_decrypted_delta={dave_decrypted_delta} dave_drops_delta={dave_drops_delta}"
+                ),
+                extra=entry,
+            )
+        self._maybe_persist(force=True)
+
+    def record_dave_state(self, snapshot: dict[str, Any], *, event: str, level: int = logging.INFO) -> None:
+        if not is_voice_packet_diag_enabled():
+            return
+        with self._lock:
+            normalized = {
+                "timestamp": self._utc_iso(),
+                "event": event,
+                "guild_id": str(snapshot["guild_id"]) if snapshot.get("guild_id") is not None else None,
+                "channel_id": str(snapshot["channel_id"]) if snapshot.get("channel_id") is not None else None,
+                "connected": bool(snapshot.get("connected", False)),
+                "listening": bool(snapshot.get("listening", False)),
+                "conn_state": str(snapshot.get("conn_state", "unknown")),
+                "dave_protocol_version": int(snapshot.get("dave_protocol_version", 0) or 0),
+                "dave_downgraded": bool(snapshot.get("dave_downgraded", False)),
+                "pending_transitions": list(snapshot.get("pending_transitions", ())),
+                "connected_user_count": int(snapshot.get("connected_user_count", 0) or 0),
+                "session_is_none": bool(snapshot.get("session_is_none", True)),
+                "session_ready": bool(snapshot.get("session_ready", False)),
+                "session_can_encrypt": bool(snapshot.get("session_can_encrypt", False)),
+                "session_status": snapshot.get("session_status"),
+                "session_epoch": snapshot.get("session_epoch"),
+                "has_secret_key": bool(snapshot.get("has_secret_key", False)),
+                "has_ws": bool(snapshot.get("has_ws", False)),
+            }
+            self._latest_dave_state = normalized
+            self._append_event_locked(
+                level=logging.getLevelName(level),
+                category="dave_state",
+                guild_id=snapshot.get("guild_id"),
+                user_id=None,
+                stage=event,
+                detail=(
+                    f"conn_state={normalized['conn_state']} dave_v={normalized['dave_protocol_version']} "
+                    f"session_is_none={normalized['session_is_none']} ready={normalized['session_ready']} "
+                    f"can_encrypt={normalized['session_can_encrypt']} epoch={normalized['session_epoch']}"
+                ),
+                extra=normalized,
+            )
+        self._maybe_persist(force=True)
 
     def get_snapshot(self, guild_id: int | None, user_id: int | None) -> dict[str, Any]:
         with self._lock:
@@ -374,8 +651,35 @@ class VoicePacketDiagnostics:
             "dave_dropped_packets": drops,
         }
 
+    def export_dashboard_payload(self) -> dict[str, Any]:
+        with self._lock:
+            streams = [
+                {
+                    "guild_id": str(gid) if gid is not None else None,
+                    "user_id": str(uid) if uid is not None else None,
+                    "dave_decrypted_packets": state.dave_decrypted_packets,
+                    "dave_passthrough_packets": state.dave_passthrough_packets,
+                    "dave_dropped_packets": dict(state.dave_dropped_packets),
+                    "sink_packets_total": state.sink_packets_total,
+                    "sink_packets_valid_audio": state.sink_packets_valid_audio,
+                    "sink_packets_silent": state.sink_packets_silent,
+                    "sink_packets_invalid": state.sink_packets_invalid,
+                    "sink_ignored_while_playing": state.sink_ignored_while_playing,
+                    "last_peak_abs": state.last_peak_abs,
+                    "last_rms": state.last_rms,
+                }
+                for (gid, uid), state in self._streams.items()
+            ]
+            return {
+                "updated_at": self._utc_iso(),
+                "decryption_status": dict(self._latest_dave_state) if self._latest_dave_state else None,
+                "streams": streams,
+                "windows": list(self._raw_windows),
+                "events": list(self._events),
+            }
 
-_SHARED_DIAGNOSTICS = VoicePacketDiagnostics()
+
+_SHARED_DIAGNOSTICS = VoicePacketDiagnostics(auto_persist=True)
 
 
 def get_voice_packet_diagnostics() -> VoicePacketDiagnostics:

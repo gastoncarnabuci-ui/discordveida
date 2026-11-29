@@ -146,6 +146,20 @@ class VoiceConversationSink(voice_recv.AudioSink):
         else:
             verdict = "no_incoming_packets_in_window"
 
+        self._diagnostics.record_raw_window(
+            guild_id=self._guild_id,
+            window_seconds=self._raw_packet_window_seconds,
+            final=final,
+            sink_packets=packet_count,
+            sink_pcm_bytes=pcm_bytes,
+            raw_decrypted_payload_bytes=payload_bytes,
+            user_none_packets=user_none_count,
+            users=users,
+            dave_decrypted_delta=delta_dave_decrypted,
+            dave_drops_delta=delta_dave_drops,
+            dave_drops_total=dave_drops_map,
+            verdict=verdict,
+        )
         logger.info(
             "TEMP_RAW_PACKET_WINDOW guild=%s window_s=%.1f final=%s "
             "sink_packets=%d sink_pcm_bytes=%d raw_decrypted_payload_bytes=%d "

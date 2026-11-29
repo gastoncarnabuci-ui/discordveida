@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .voice_packet_diag import get_voice_packet_diagnostics
+
 logger = logging.getLogger("discord_bot.voice_state_monitor")
 
 
@@ -153,6 +155,11 @@ def log_voice_client_state(
             event,
             summary,
         )
+    get_voice_packet_diagnostics().record_dave_state(
+        asdict(curr),
+        event=event,
+        level=level,
+    )
     return curr
 
 

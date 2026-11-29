@@ -14,6 +14,7 @@ from discord.http import Route
 from .ai import AnswerService, UserCooldown
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
+from .reactions import MessageReactionService
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
 from .voice_packet_diag import get_voice_packet_diagnostics
@@ -31,7 +32,7 @@ VOICE_LEAVE_GRACE_SECONDS = 10.0
 APP_DESCRIPTION = (
     "Bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
     "/salir: desconecta; /escuchar: responde al micrófono; /callar: pausa la escucha; "
-    "/probarvoz: prueba el audio; /ayuda: muestra comandos. Responde al mencionarlo o responderle."
+    "/probarvoz: prueba el audio; /ayuda: muestra comandos. Responde mencionándolo o respondiéndole y reacciona con emojis."
 )
 
 
@@ -53,6 +54,40 @@ def format_reply(text: str) -> str:
     if len(text) <= MAX_REPLY_LENGTH:
         return text
     return text[: MAX_REPLY_LENGTH - 1].rstrip() + "…"
+
+
+def resolve_user_name(user: object | None) -> str:
+    """Return a clean spoken/display username for addressing a Discord user."""
+    if user is None:
+        return ""
+    for attr in ("display_name", "global_name", "name"):
+        raw = getattr(user, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            cleaned = re.sub(r"[*_`~|<>@#]", "", raw).strip()
+            candidate = cleaned or raw.strip()
+            if candidate:
+                return candidate[:40]
+    return ""
+
+
+def format_user_reply(user_name: str, answer: str) -> str:
+    """Ensure every reply addresses the user by their username."""
+    text = answer.strip()
+    name = user_name.strip()
+    if not text:
+        return ""
+    if not name:
+        return text
+    lower_text = text.casefold()
+    lower_name = name.casefold()
+    if (
+        lower_text.startswith(f"{lower_name},")
+        or lower_text.startswith(f"{lower_name}:")
+        or lower_text.startswith(f"{lower_name}.")
+        or lower_text.startswith(f"hola {lower_name}")
+    ):
+        return text
+    return f"{name}, {text}"
 
 
 def _normalize_role_name(name: str) -> str:
@@ -140,18 +175,22 @@ async def _announce_voice_join(
 def build_bot(
     *,
     voice_leave_grace_seconds: float = VOICE_LEAVE_GRACE_SECONDS,
+    answer_service: AnswerService | None = None,
+    reaction_service: MessageReactionService | None = None,
 ) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
     intents.message_content = True
     intents.voice_states = True
-    answer_service = AnswerService()
+    answer_service = answer_service or AnswerService()
+    reaction_service = reaction_service or MessageReactionService()
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
     voice_sinks: dict[int, VoiceConversationSink] = {}
     listening_channels: dict[int, object] = {}
     pending_voice_disconnects: dict[int, asyncio.Task[None]] = {}
     voice_state_monitors: dict[int, asyncio.Task[None]] = {}
+    reaction_tasks: set[asyncio.Task[None]] = set()
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
@@ -178,12 +217,15 @@ def build_bot(
             pending_voice_disconnects.clear()
             monitor_tasks = list(voice_state_monitors.values())
             voice_state_monitors.clear()
-            for task in [*pending_tasks, *monitor_tasks]:
+            active_reaction_tasks = list(reaction_tasks)
+            reaction_tasks.clear()
+            for task in [*pending_tasks, *monitor_tasks, *active_reaction_tasks]:
                 task.cancel()
-            all_tasks = [*pending_tasks, *monitor_tasks]
+            all_tasks = [*pending_tasks, *monitor_tasks, *active_reaction_tasks]
             if all_tasks:
                 await asyncio.gather(*all_tasks, return_exceptions=True)
             await voice_output.close()
+            await reaction_service.close()
             await answer_service.close()
             await super().close()
 
@@ -288,13 +330,42 @@ def build_bot(
             )
         return False
 
+    async def _maybe_react_to_message(message: discord.Message) -> None:
+        add_reaction = getattr(message, "add_reaction", None)
+        if not callable(add_reaction):
+            return
+        channel_id = getattr(getattr(message, "channel", None), "id", None) or 0
+        try:
+            emoji = await reaction_service.choose_reaction(
+                channel_id,
+                getattr(message, "content", "") or "",
+            )
+            if emoji:
+                await add_reaction(emoji)
+        except asyncio.CancelledError:
+            return
+        except (discord.Forbidden, discord.HTTPException):
+            logger.debug("Could not add reaction to message in channel %s.", channel_id)
+        except Exception as error:
+            logger.debug(
+                "Unexpected reaction error (%s): %s",
+                type(error).__name__,
+                error,
+            )
+
     async def handle_voice_utterance(guild_id: int, user_id: int, audio_wav: bytes) -> None:
         diag = get_voice_packet_diagnostics()
+        guild = bot.get_guild(guild_id)
+        speaker = guild.get_member(user_id) if guild is not None else None
+        if speaker is None:
+            speaker = bot.get_user(user_id)
+        user_name = resolve_user_name(speaker)
         try:
             answer = await answer_service.answer_audio(
                 user_id=user_id,
                 channel_id=guild_id,
                 audio_wav=audio_wav,
+                user_name=user_name,
             )
         except UserCooldown:
             diag.record_utterance_stage(guild_id, user_id, "user_cooldown_ignored")
@@ -304,13 +375,13 @@ def build_bot(
             diag.record_utterance_stage(guild_id, user_id, "ai_returned_empty")
             logger.info("Voice utterance produced no answer to speak (user=%s).", user_id)
             return
-        guild = bot.get_guild(guild_id)
+        addressed_answer = format_user_reply(user_name, answer)
         fallback_channel = listening_channels.get(guild_id)
         if fallback_channel is None and guild is not None:
             fallback_channel = _announcement_channel(guild)
         queued = await speak_if_connected(
             guild_id,
-            answer,
+            addressed_answer,
             fallback_channel=fallback_channel,
         )
         if queued:
@@ -318,14 +389,14 @@ def build_bot(
                 guild_id,
                 user_id,
                 "queued_for_tts",
-                detail=f"answer_chars={len(answer)}",
+                detail=f"answer_chars={len(addressed_answer)}",
             )
         else:
             diag.record_utterance_stage(
                 guild_id,
                 user_id,
                 "tts_queue_rejected",
-                detail=f"answer_chars={len(answer)}",
+                detail=f"answer_chars={len(addressed_answer)}",
                 level=logging.WARNING,
             )
             logger.warning(
@@ -352,19 +423,22 @@ def build_bot(
     async def preguntar(interaction: discord.Interaction, pregunta: str) -> None:
         await interaction.response.defer(thinking=True)
         channel_id = interaction.channel_id or interaction.user.id
+        user_name = resolve_user_name(interaction.user)
         try:
             answer = await answer_service.answer(
                 user_id=interaction.user.id,
                 channel_id=channel_id,
                 question=pregunta,
+                user_name=user_name,
             )
         except UserCooldown:
             answer = "Un segundo. Incluso una supercomputadora merece procesar una sola pregunta a la vez."
+        addressed_answer = format_user_reply(user_name, answer)
         await interaction.followup.send(
-            format_reply(answer),
+            format_reply(addressed_answer),
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        await speak_if_connected(interaction.guild_id, answer)
+        await speak_if_connected(interaction.guild_id, addressed_answer)
 
     @bot.tree.command(
         name="llamar",
@@ -695,7 +769,8 @@ def build_bot(
             "`/callar`: detiene el procesamiento de audio (Owners).\n"
             "`/probarvoz`: envía una frase corta para revisar si se escucha el bot (Owners).\n"
             "`/ayuda`: muestra esta lista.\n\n"
-            "Solo respondo cuando me mencionan o responden a mis mensajes (sin auto-respuesta en `#general`). "
+            "Solo respondo cuando me mencionan o responden a mis mensajes (sin auto-respuesta en `#general`), "
+            "reacciono con emojis usando otra API de Google y siempre digo tu usuario al contestarte. "
             "El audio solo se procesa mientras `/escuchar` está activo y no se guarda localmente."
         )
         await interaction.response.send_message(
@@ -788,6 +863,11 @@ def build_bot(
         if message.author.bot or bot.user is None:
             return
 
+        if reaction_service.is_configured() and callable(getattr(message, "add_reaction", None)):
+            task = asyncio.create_task(_maybe_react_to_message(message))
+            reaction_tasks.add(task)
+            task.add_done_callback(reaction_tasks.discard)
+
         is_mentioned = bot.user in message.mentions
         replied_to_bot = False
         if message.reference is not None:
@@ -806,6 +886,7 @@ def build_bot(
         if not is_mentioned and not replied_to_bot:
             return
 
+        user_name = resolve_user_name(message.author)
         question = message.content
         if is_mentioned:
             question = question.replace(f"<@{bot.user.id}>", "").replace(
@@ -813,8 +894,12 @@ def build_bot(
             )
         question = question.strip()
         if not question:
-            await message.reply(
+            empty_reply = format_user_reply(
+                user_name,
                 "Me invocaste sin una pregunta. Qué despliegue de eficiencia humana.",
+            )
+            await message.reply(
+                format_reply(empty_reply),
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -826,19 +911,21 @@ def build_bot(
                     user_id=message.author.id,
                     channel_id=message.channel.id,
                     question=question,
+                    user_name=user_name,
                 )
             except UserCooldown:
                 answer = "Dame un instante antes de la siguiente pregunta. Mis circuitos no son una ventanilla de atención."
 
+        addressed_answer = format_user_reply(user_name, answer)
         await message.reply(
-            format_reply(answer),
+            format_reply(addressed_answer),
             mention_author=False,
             allowed_mentions=discord.AllowedMentions.none(),
         )
         if message.guild is not None:
             await speak_if_connected(
                 message.guild.id,
-                answer,
+                addressed_answer,
                 fallback_channel=message.channel,
             )
 
