@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from dataclasses import asdict, dataclass
@@ -35,6 +36,8 @@ class VoiceClientSnapshot:
     session_epoch: str | None
     has_secret_key: bool
     has_ws: bool
+    voice_latency_ms: float | None = None
+    channel_member_count: int = 0
 
 
 def _safe_call_bool(obj: Any, method_name: str) -> bool:
@@ -45,6 +48,13 @@ def _safe_call_bool(obj: Any, method_name: str) -> bool:
         return bool(fn())
     except Exception:
         return False
+
+
+def _safe_latency_ms(voice_client: Any) -> float | None:
+    raw = getattr(voice_client, "latency", None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+        return round(float(raw) * 1000.0, 1)
+    return None
 
 
 def capture_voice_client_snapshot(voice_client: Any) -> VoiceClientSnapshot:
@@ -65,10 +75,21 @@ def capture_voice_client_snapshot(voice_client: Any) -> VoiceClientSnapshot:
         else ()
     )
 
-    connected_users = getattr(conn, "connected_user_ids", None)
-    connected_user_count = (
-        len(connected_users) if isinstance(connected_users, (set, list, tuple)) else 0
+    connected_flag = _safe_call_bool(voice_client, "is_connected")
+    channel_members = getattr(channel, "members", None)
+    channel_member_count = (
+        len(channel_members) if isinstance(channel_members, (set, list, tuple)) else 0
     )
+
+    connected_users = getattr(conn, "connected_user_ids", None)
+    if isinstance(connected_users, (set, list, tuple)):
+        connected_user_count = len(connected_users)
+    elif connected_flag and isinstance(channel_members, (set, list, tuple)):
+        connected_user_count = sum(
+            1 for member in channel_members if not getattr(member, "bot", False)
+        )
+    else:
+        connected_user_count = 0
 
     session = getattr(conn, "dave_session", None)
     raw_status = getattr(session, "status", None) if session is not None else None
@@ -77,7 +98,7 @@ def capture_voice_client_snapshot(voice_client: Any) -> VoiceClientSnapshot:
     return VoiceClientSnapshot(
         guild_id=getattr(guild, "id", None),
         channel_id=getattr(channel, "id", None),
-        connected=_safe_call_bool(voice_client, "is_connected"),
+        connected=connected_flag,
         listening=_safe_call_bool(voice_client, "is_listening"),
         conn_state=str(conn_state),
         dave_protocol_version=int(getattr(conn, "dave_protocol_version", 0) or 0),
@@ -94,6 +115,8 @@ def capture_voice_client_snapshot(voice_client: Any) -> VoiceClientSnapshot:
         has_secret_key=bool(getattr(conn, "secret_key", None)),
         has_ws=getattr(conn, "ws", None) is not None
         and type(getattr(conn, "ws", None)).__name__ != "_MissingSentinel",
+        voice_latency_ms=_safe_latency_ms(voice_client),
+        channel_member_count=channel_member_count,
     )
 
 

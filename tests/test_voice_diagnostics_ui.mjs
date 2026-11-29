@@ -12,6 +12,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   getPacificDateString,
   readBotStatus,
+  readVoiceTelemetry,
+  saveRemoteTelemetrySnapshot,
+  validateRemoteTelemetryUrl,
+  verifyTelemetryAuthHeader,
 } from "../src/web/bot_status_helpers.mjs";
 import {
   parseDiagnosticLogs,
@@ -111,6 +115,7 @@ test("readBotStatus computes quotas, Pacific date rollover, connection state, an
       env: {
         GEMINI_QUOTA_FILE: quotaFile,
         VOICE_DIAG_FILE: diagFile,
+        VOICE_TELEMETRY_FILE: path.join(tmpDir, "missing-telemetry.json"),
         BOT_LOCK_PATH: lockFile,
         GEMINI_MODEL: "gemini-3.1-flash-lite",
         GEMINI_TTS_MODEL: "gemini-3.8-flash-lite-tts",
@@ -143,6 +148,7 @@ test("readBotStatus computes quotas, Pacific date rollover, connection state, an
       discordBotToken: true,
       geminiApiKey: true,
       geminiReactionsApiKey: false,
+      voiceTelemetryToken: false,
     });
 
     const serialized = JSON.stringify(status);
@@ -162,6 +168,7 @@ test("readBotStatus computes quotas, Pacific date rollover, connection state, an
       env: {
         GEMINI_QUOTA_FILE: quotaFile,
         VOICE_DIAG_FILE: path.join(tmpDir, "missing-diag.json"),
+        VOICE_TELEMETRY_FILE: path.join(tmpDir, "missing-telemetry.json"),
         BOT_LOCK_PATH: path.join(tmpDir, "missing-lock.json"),
       },
     });
@@ -350,6 +357,7 @@ test("BotStatusDashboard renders real-time connection, rate limits, and remainin
         discordBotToken: true,
         geminiApiKey: true,
         geminiReactionsApiKey: false,
+        voiceTelemetryToken: true,
       },
     };
 
@@ -364,6 +372,122 @@ test("BotStatusDashboard renders real-time connection, rate limits, and remainin
     assert.match(markup, /gemini-3\.8-flash-lite-tts/);
     assert.match(markup, /35s/);
     assert.match(markup, /role="progressbar"/);
+    assert.match(markup, /Remote Telemetry &amp; Discord Voice Gateway/);
+    assert.match(markup, /DAVE E2EE Readiness/);
+    assert.match(markup, /Connected Voice Users/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("verifyTelemetryAuthHeader, validateRemoteTelemetryUrl, and remote push telemetry behave securely", async () => {
+  assert.equal(verifyTelemetryAuthHeader("Bearer abc", {}).status, 503);
+  assert.equal(verifyTelemetryAuthHeader("", { VOICE_TELEMETRY_TOKEN: "top-secret" }).status, 401);
+  assert.equal(verifyTelemetryAuthHeader("Bearer wrong", { VOICE_TELEMETRY_TOKEN: "top-secret" }).status, 401);
+  assert.equal(verifyTelemetryAuthHeader("Bearer top-secret", { VOICE_TELEMETRY_TOKEN: "top-secret" }).ok, true);
+
+  assert.equal(validateRemoteTelemetryUrl("https://bot.example.com/voice-telemetry"), "https://bot.example.com/voice-telemetry");
+  assert.equal(validateRemoteTelemetryUrl("http://127.0.0.1:8080/voice-telemetry"), null);
+  assert.equal(validateRemoteTelemetryUrl("http://169.254.169.254/latest/meta-data"), null);
+  assert.equal(validateRemoteTelemetryUrl("http://10.0.0.12/voice-telemetry"), null);
+  assert.equal(validateRemoteTelemetryUrl("http://localhost:9000/voice-telemetry"), null);
+  assert.equal(validateRemoteTelemetryUrl("ftp://bot.example.com/voice-telemetry"), null);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "veida-remote-telemetry-"));
+  try {
+    const fixedNow = new Date("2026-11-29T18:00:00.000Z");
+    const todayLA = getPacificDateString(fixedNow);
+    const telemetryFile = path.join(tmpDir, "remote_voice_telemetry.json");
+
+    await saveRemoteTelemetrySnapshot(
+      {
+        updated_at: "2026-11-29T17:59:55.000Z",
+        remote_server: {
+          bot_online: true,
+          bot_user_id: "999",
+          host: "replit-prod-1",
+          pid: 3120,
+          uptime_seconds: 125.4,
+          guilds_count: 2,
+        },
+        voice_gateway: {
+          connected: true,
+          listening: true,
+          conn_state: "connected",
+          has_ws: true,
+          has_secret_key: true,
+          guild_id: "42",
+          channel_id: "88",
+          voice_latency_ms: 38.2,
+          gateway_latency_ms: 29.5,
+        },
+        dave: {
+          protocol_version: 1,
+          downgraded: false,
+          session_is_none: false,
+          session_ready: true,
+          session_can_encrypt: true,
+          session_status: "ACTIVE",
+          session_epoch: "5",
+          pending_transitions: [],
+        },
+        connected_user_count: 3,
+        channel_member_count: 4,
+        daily_quota: {
+          date: todayLA,
+          text: 4,
+          tts: 2,
+          text_limit: 20,
+          tts_limit: 10,
+        },
+      },
+      {
+        rootDir: tmpDir,
+        env: { VOICE_TELEMETRY_FILE: telemetryFile },
+        now: new Date("2026-11-29T17:59:56.000Z"),
+      },
+    );
+
+    const fresh = await readVoiceTelemetry({
+      rootDir: tmpDir,
+      env: { VOICE_TELEMETRY_FILE: telemetryFile, VOICE_TELEMETRY_STALE_SECONDS: "30" },
+      now: fixedNow,
+    });
+    assert.equal(fresh.source, "remote_push");
+    assert.equal(fresh.isStale, false);
+    assert.equal(fresh.voiceGateway.connected, true);
+    assert.equal(fresh.voiceGateway.connState, "connected");
+    assert.equal(fresh.dave.sessionReady, true);
+    assert.equal(fresh.dave.sessionCanEncrypt, true);
+    assert.equal(fresh.connectedUserCount, 3);
+    assert.equal(fresh.remoteServer.host, "replit-prod-1");
+
+    const status = await readBotStatus({
+      rootDir: tmpDir,
+      env: {
+        VOICE_TELEMETRY_FILE: telemetryFile,
+        VOICE_TELEMETRY_TOKEN: "secret-token",
+        VOICE_DIAG_FILE: path.join(tmpDir, "missing-diag.json"),
+        BOT_LOCK_PATH: path.join(tmpDir, "missing-lock.json"),
+        GEMINI_QUOTA_FILE: path.join(tmpDir, "missing-quota.json"),
+      },
+      now: fixedNow,
+    });
+    assert.equal(status.connection.status, "voice_active");
+    assert.equal(status.connection.telemetrySource, "remote_push");
+    assert.equal(status.connection.connectedUsers, 3);
+    assert.equal(status.dailyQuota.text.used, 4);
+    assert.equal(status.dailyQuota.text.remaining, 16);
+    assert.equal(status.dailyQuota.tts.used, 2);
+    assert.equal(status.dailyQuota.tts.remaining, 8);
+    assert.equal(status.credentials.voiceTelemetryToken, true);
+
+    const stale = await readVoiceTelemetry({
+      rootDir: tmpDir,
+      env: { VOICE_TELEMETRY_FILE: telemetryFile, VOICE_TELEMETRY_STALE_SECONDS: "30" },
+      now: new Date("2026-11-29T18:02:00.000Z"),
+    });
+    assert.equal(stale.isStale, true);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

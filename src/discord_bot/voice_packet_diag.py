@@ -599,6 +599,8 @@ class VoicePacketDiagnostics:
                 "dave_downgraded": bool(snapshot.get("dave_downgraded", False)),
                 "pending_transitions": list(snapshot.get("pending_transitions", ())),
                 "connected_user_count": int(snapshot.get("connected_user_count", 0) or 0),
+                "channel_member_count": int(snapshot.get("channel_member_count", 0) or 0),
+                "voice_latency_ms": snapshot.get("voice_latency_ms"),
                 "session_is_none": bool(snapshot.get("session_is_none", True)),
                 "session_ready": bool(snapshot.get("session_ready", False)),
                 "session_can_encrypt": bool(snapshot.get("session_can_encrypt", False)),

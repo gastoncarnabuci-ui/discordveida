@@ -3,7 +3,13 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { readBotStatus } from "./src/web/bot_status_helpers.mjs";
+import {
+  readBotStatus,
+  readVoiceTelemetry,
+  resolveSafeFilePath,
+  saveRemoteTelemetrySnapshot,
+  verifyTelemetryAuthHeader,
+} from "./src/web/bot_status_helpers.mjs";
 import { renderVoiceDiagnosticsPage } from "./src/web/voice_diagnostics_ui.mjs";
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -11,6 +17,7 @@ const HOST = "0.0.0.0";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PARSER_ASSET_PATH = path.join(ROOT_DIR, "src", "web", "voice_diagnostics_parser.mjs");
 const BOT_STATUS_BUNDLE_PATH = path.join(ROOT_DIR, "public", "assets", "bot_status_dashboard.js");
+const MAX_TELEMETRY_BODY_BYTES = 256 * 1024;
 
 const BOT_COMMANDS = [
   { name: "/preguntar", description: "Consulta a Gemini (y habla si está en voz)" },
@@ -27,7 +34,54 @@ function getDiagFilePath() {
   return path.resolve(ROOT_DIR, configured);
 }
 
+function getTelemetryFilePath() {
+  return resolveSafeFilePath(
+    ROOT_DIR,
+    process.env.VOICE_TELEMETRY_FILE,
+    "data/remote_voice_telemetry.json",
+  );
+}
+
+async function readJsonBody(req, maxBytes = MAX_TELEMETRY_BODY_BYTES) {
+  let totalBytes = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      const error = new Error("Payload too large");
+      error.statusCode = 413;
+      throw error;
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    const error = new Error("Empty JSON body");
+    error.statusCode = 400;
+    throw error;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const error = new Error("Malformed JSON body");
+    error.statusCode = 400;
+    throw error;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const error = new Error("Telemetry payload must be a JSON object");
+    error.statusCode = 400;
+    throw error;
+  }
+  return parsed;
+}
+
 async function readDiagnosticSnapshot() {
+  const telemetry = await readVoiceTelemetry({ rootDir: ROOT_DIR });
+  if (telemetry.diagnostics && telemetry.diagnostics.available) {
+    return telemetry.diagnostics;
+  }
   const diagPath = getDiagFilePath();
   try {
     const raw = await fs.readFile(diagPath, "utf8");
@@ -65,6 +119,7 @@ function getEnvStatus() {
     ["DISCORD_BOT_TOKEN", Boolean(process.env.DISCORD_BOT_TOKEN)],
     ["GEMINI_API_KEY", Boolean(process.env.GEMINI_API_KEY)],
     ["GEMINI_REACTIONS_API_KEY", Boolean(process.env.GEMINI_REACTIONS_API_KEY)],
+    ["VOICE_TELEMETRY_TOKEN", Boolean(process.env.VOICE_TELEMETRY_TOKEN)],
   ];
 }
 
@@ -85,6 +140,7 @@ function getRuntimeConfig() {
     ["GEMINI_TTS_RPM_LIMIT", process.env.GEMINI_TTS_RPM_LIMIT || process.env.GEMINI_RPM_LIMIT || "5"],
     ["TTS_CACHE_ENABLED", process.env.TTS_CACHE_ENABLED || "1"],
     ["VOICE_PRIORITY_PAUSE_REACTIONS", process.env.VOICE_PRIORITY_PAUSE_REACTIONS || "1"],
+    ["VOICE_TELEMETRY_ENDPOINT", "/api/voice-telemetry"],
   ];
 }
 
@@ -128,23 +184,71 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url === "/api/bot-status") {
       const payload = await readBotStatus({ rootDir: ROOT_DIR });
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (req.method === "GET" && url === "/api/voice-telemetry") {
+      const payload = await readVoiceTelemetry({ rootDir: ROOT_DIR });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (req.method === "POST" && url === "/api/voice-telemetry") {
+      const auth = verifyTelemetryAuthHeader(req.headers.authorization);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: auth.error }));
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = Number.isInteger(err?.statusCode) ? err.statusCode : 400;
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err?.message || "Invalid request payload" }));
+        return;
+      }
+      const saved = await saveRemoteTelemetrySnapshot(body, { rootDir: ROOT_DIR });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          received_at: saved.received_at,
+          voice_connected: saved.voice_gateway.connected,
+          dave_ready: saved.dave.session_ready,
+          connected_user_count: saved.connected_user_count,
+        }),
+      );
       return;
     }
 
     if (req.method === "GET" && url === "/api/voice-diagnostics") {
       const payload = await readDiagnosticSnapshot();
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
       res.end(JSON.stringify(payload));
       return;
     }
 
     if (req.method === "POST" && url === "/api/voice-diagnostics/clear") {
-      try {
-        await fs.unlink(getDiagFilePath());
-      } catch (error) {
-        if (!error || error.code !== "ENOENT") throw error;
+      for (const filePath of [getDiagFilePath(), getTelemetryFilePath()]) {
+        try {
+          await fs.unlink(filePath);
+        } catch (error) {
+          if (!error || error.code !== "ENOENT") throw error;
+        }
       }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ cleared: true }));
