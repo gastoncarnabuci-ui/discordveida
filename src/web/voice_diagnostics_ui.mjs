@@ -7,15 +7,22 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+function serializeJsonForScriptTag(value) {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026");
+}
+
 export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {}) {
-  const initialConfig = JSON.stringify({ commands, envStatus });
+  const initialConfig = serializeJsonForScriptTag({ commands, envStatus });
 
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Discord Answer Bot (Beida) · Voice Diagnostics</title>
+    <title>V.E.I.D.A · Voice Diagnostics</title>
     <meta name="description" content="Voice diagnostic inspector for DAVE E2EE decryption status, raw packet windows, and PCM audio logs." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -628,7 +635,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
     <div class="app-shell">
       <aside class="sidebar" aria-label="Primary navigation">
         <div class="brand-block">
-          <p class="brand-title">Beida Voice Console</p>
+          <p class="brand-title">V.E.I.D.A Voice Console</p>
           <p class="brand-subtitle">DAVE E2EE &amp; Audio Pipeline</p>
         </div>
         <nav class="nav-list" id="sidebar-nav">
@@ -651,7 +658,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
       <div class="main-column">
         <header class="topbar">
           <div class="breadcrumb">
-            <span>Beida</span>
+            <span>V.E.I.D.A</span>
             <span aria-hidden="true">/</span>
             <span class="breadcrumb-strong" id="topbar-view-title">Voice Diagnostics</span>
             <span aria-hidden="true">·</span>
@@ -673,7 +680,7 @@ export function renderVoiceDiagnosticsPage({ commands = [], envStatus = [] } = {
       </div>
     </div>
 
-    <script id="bot-config-json" type="application/json">${escapeHtml(initialConfig)}</script>
+    <script id="bot-config-json" type="application/json">${initialConfig}</script>
     <script type="module">
       import { parseDiagnosticLogs, summarizeDiagnostics } from "/assets/voice_diagnostics_parser.mjs";
 

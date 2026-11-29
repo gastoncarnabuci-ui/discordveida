@@ -16,9 +16,16 @@ logger = logging.getLogger(__name__)
 
 DECISIONS_MODEL = "gemini-decision-1"
 FLASH_LITE_MODEL = "gemini-3.1-flash-lite"
+EMBEDDING_MODEL = "gemini-embedding-2"
 DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
 FLASH_LITE_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{FLASH_LITE_MODEL}:generateContent"
+)
+EMBEDDING_ENDPOINT = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:embedContent"
+)
+BATCH_EMBEDDING_ENDPOINT = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:batchEmbedContents"
 )
 NATURAL_LANGUAGE_ENDPOINT = (
     "https://language.googleapis.com/v1/documents:analyzeSentiment"
@@ -41,8 +48,29 @@ REACTION_EMOJI_MAP: dict[str, str] = {
 
 ALLOWED_REACTIONS = tuple(REACTION_EMOJI_MAP.values())
 _COMMAND_PREFIXES = ("/", "!")
+_EMBEDDING_PROTOTYPES: tuple[tuple[str, str], ...] = (
+    ("funny", "chiste gracioso risa jajaja meme broma sarcasmo"),
+    ("celebrate", "felicidades ganamos logro victoria fiesta genial increíble"),
+    ("heart", "gracias cariño abrazo te quiero qué lindo apoyo"),
+    ("curious", "pregunta duda cómo funciona por qué misterio interesante"),
+    ("shocked", "qué locura imposible no lo puedo creer sorprendente"),
+    ("skeptical", "sospechoso dudoso raro seguro no me convence"),
+    ("agree", "totalmente de acuerdo buena idea exacto sí claro"),
+)
+_EMBEDDING_MIN_SIMILARITY = 0.45
 
 RequestFn = Callable[[str, dict[str, str], dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(y * y for y in b) ** 0.5
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
 
 
 def _parse_float_env(name: str, default: float) -> float:
@@ -178,6 +206,7 @@ class MessageReactionService:
         self._channel_last_reaction: dict[int, float] = {}
         self._rpm_timestamps: deque[float] = deque()
         self._decisions_unavailable = False
+        self._prototype_embeddings: dict[str, list[float]] | None = None
 
     def _resolve_provider_and_key(self) -> tuple[str, str | None]:
         configured_provider = (
@@ -210,6 +239,9 @@ class MessageReactionService:
 
         if configured_provider == "flash_lite":
             return "flash_lite", reaction_key or fallback_gemini_key or None
+
+        if configured_provider == "embedding":
+            return "embedding", reaction_key or fallback_gemini_key or None
 
         if not configured_provider and language_key and not reaction_key:
             return "natural_language", language_key
@@ -268,6 +300,8 @@ class MessageReactionService:
             return await self._choose_via_natural_language(api_key, excerpt)
         if provider == "flash_lite":
             return await self._choose_via_flash_lite(api_key, excerpt)
+        if provider == "embedding":
+            return await self._choose_via_embedding(api_key, excerpt)
 
         emoji, fallback_to_flash_lite = await self._choose_via_decisions(api_key, excerpt)
         if fallback_to_flash_lite:
@@ -445,6 +479,80 @@ class MessageReactionService:
         if not isinstance(score, (int, float)) or not isinstance(magnitude, (int, float)):
             return None
         return map_sentiment_to_emoji(float(score), float(magnitude))
+
+    async def _ensure_prototype_embeddings(self, api_key: str) -> dict[str, list[float]] | None:
+        if self._prototype_embeddings is not None:
+            return self._prototype_embeddings
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+            "User-Agent": "aistudio-build",
+        }
+        requests_payload = {
+            "requests": [
+                {
+                    "model": f"models/{EMBEDDING_MODEL}",
+                    "content": {"parts": [{"text": phrase}]},
+                }
+                for _, phrase in _EMBEDDING_PROTOTYPES
+            ]
+        }
+        try:
+            status, data = await self._request_fn(BATCH_EMBEDDING_ENDPOINT, headers, requests_payload)
+        except Exception as error:
+            logger.warning("Gemini embedding batch failed: %s", type(error).__name__)
+            return None
+        if status >= 400:
+            logger.warning("Gemini embedding batch rejected (HTTP %s).", status)
+            return None
+        embeddings = data.get("embeddings")
+        if not isinstance(embeddings, list) or len(embeddings) != len(_EMBEDDING_PROTOTYPES):
+            return None
+        loaded: dict[str, list[float]] = {}
+        for (category, _), item in zip(_EMBEDDING_PROTOTYPES, embeddings):
+            values = item.get("values") if isinstance(item, dict) else None
+            if not isinstance(values, list) or not values:
+                return None
+            loaded[category] = [float(v) for v in values]
+        self._prototype_embeddings = loaded
+        return loaded
+
+    async def _choose_via_embedding(self, api_key: str, text: str) -> str | None:
+        prototypes = await self._ensure_prototype_embeddings(api_key)
+        if not prototypes:
+            return None
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+            "User-Agent": "aistudio-build",
+        }
+        payload: dict[str, Any] = {
+            "model": f"models/{EMBEDDING_MODEL}",
+            "content": {"parts": [{"text": text}]},
+        }
+        try:
+            status, data = await self._request_fn(EMBEDDING_ENDPOINT, headers, payload)
+        except Exception as error:
+            logger.warning("Gemini embedding reaction request failed: %s", type(error).__name__)
+            return None
+        if status >= 400:
+            logger.warning("Gemini embedding reaction rejected (HTTP %s).", status)
+            return None
+        emb = data.get("embedding")
+        values = emb.get("values") if isinstance(emb, dict) else None
+        if not isinstance(values, list) or not values:
+            return None
+        msg_vec = [float(v) for v in values]
+        best_category = ""
+        best_score = -1.0
+        for category, proto_vec in prototypes.items():
+            sim = _cosine_similarity(msg_vec, proto_vec)
+            if sim > best_score:
+                best_score = sim
+                best_category = category
+        if best_score < _EMBEDDING_MIN_SIMILARITY:
+            return None
+        return REACTION_EMOJI_MAP.get(best_category)
 
     async def close(self) -> None:
         return None

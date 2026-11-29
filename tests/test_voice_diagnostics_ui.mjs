@@ -54,13 +54,19 @@ test("parseDiagnosticLogs returns empty state for unrecognized text", () => {
 
 test("renderVoiceDiagnosticsPage outputs clean console HTML without alert or open", () => {
   const html = renderVoiceDiagnosticsPage({
-    commands: [{ name: "/escuchar", description: "Activa escucha" }],
+    commands: [{ name: "/escuchar", description: "Activa escucha <test>" }],
     envStatus: [["DISCORD_BOT_TOKEN", false]],
   });
-  assert.match(html, /Beida Voice Console/);
+  assert.match(html, /V\.E\.I\.D\.A Voice Console/);
   assert.match(html, /Overview &amp; Decryption/);
   assert.match(html, /Packet Logs/);
   assert.match(html, /\/api\/voice-diagnostics/);
   assert.equal(html.includes("window.alert"), false);
   assert.equal(html.includes("window.open"), false);
+
+  const match = html.match(/<script id="bot-config-json" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(match, "Expected #bot-config-json script tag");
+  const parsedConfig = JSON.parse(match[1]);
+  assert.equal(parsedConfig.commands[0].name, "/escuchar");
+  assert.equal(parsedConfig.commands[0].description, "Activa escucha <test>");
 });

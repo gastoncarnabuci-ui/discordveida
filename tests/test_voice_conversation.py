@@ -1083,6 +1083,32 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await fb_svc.choose_reaction(789, "Ganamos el torneo hoy!"), "🎉")
         self.assertEqual(fb_svc.active_provider(), "flash_lite")
 
+        # gemini-embedding-2 embeds prototypes once and classifies messages without Cloud Language API
+        from discord_bot.reactions import BATCH_EMBEDDING_ENDPOINT, _EMBEDDING_PROTOTYPES
+
+        async def embed_request(
+            url: str,
+            headers: dict[str, str],
+            payload: dict[str, object],
+        ) -> tuple[int, dict[str, object]]:
+            if url == BATCH_EMBEDDING_ENDPOINT:
+                # 7 orthogonal-ish vectors; prototype index 1 is "celebrate"
+                vecs = [
+                    [1.0 if i == idx else 0.0 for i in range(len(_EMBEDDING_PROTOTYPES))]
+                    for idx in range(len(_EMBEDDING_PROTOTYPES))
+                ]
+                return 200, {"embeddings": [{"values": v} for v in vecs]}
+            return 200, {"embedding": {"values": [0.0, 0.99, 0.0, 0.0, 0.0, 0.0, 0.0]}}
+
+        emb_svc = MessageReactionService(
+            provider="embedding",
+            api_key="embed-key-4",
+            cooldown_seconds=0.0,
+            request_fn=embed_request,
+            monotonic_fn=lambda: mono,
+        )
+        self.assertEqual(await emb_svc.choose_reaction(999, "Campeones hoy!"), "🎉")
+
     async def test_bot_reacts_with_secondary_google_api_and_addresses_user_every_reply(self) -> None:
         from discord_bot.reactions import MessageReactionService
 

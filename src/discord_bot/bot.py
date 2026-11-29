@@ -30,7 +30,7 @@ MAX_REPLY_LENGTH = 1900
 DEFAULT_AUTOJOIN_ROLE_NAME = "Owners:purple_heart:"
 VOICE_LEAVE_GRACE_SECONDS = 10.0
 APP_DESCRIPTION = (
-    "Bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
+    "V.E.I.D.A: bot sarcástico de charla. /preguntar: consulta a Gemini; /llamar: entra a voz; "
     "/salir: desconecta; /escuchar: responde al micrófono; /callar: pausa la escucha; "
     "/probarvoz: prueba el audio; /ayuda: muestra comandos. Responde mencionándolo o respondiéndole y reacciona con emojis."
 )

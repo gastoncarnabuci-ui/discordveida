@@ -63,7 +63,6 @@ function getEnvStatus() {
     ["DISCORD_BOT_TOKEN", Boolean(process.env.DISCORD_BOT_TOKEN)],
     ["GEMINI_API_KEY", Boolean(process.env.GEMINI_API_KEY)],
     ["GEMINI_REACTIONS_API_KEY", Boolean(process.env.GEMINI_REACTIONS_API_KEY)],
-    ["GOOGLE_LANGUAGE_API_KEY", Boolean(process.env.GOOGLE_LANGUAGE_API_KEY)],
   ];
 }
 
