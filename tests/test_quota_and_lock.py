@@ -27,6 +27,10 @@ try:
         GlobalRateLimitExceeded,
         QuotaTracker,
     )
+    from discord_bot.content_filter import (
+        SEXUAL_REFUSAL_MESSAGE,
+        is_sexual_query,
+    )
 except ModuleNotFoundError:
     def _load_module(name: str, file_path: Path):
         spec = importlib.util.spec_from_file_location(name, file_path)
@@ -38,12 +42,15 @@ except ModuleNotFoundError:
 
     _lock_mod = _load_module("discord_bot_instance_lock", SRC_DIR / "discord_bot" / "instance_lock.py")
     _quota_mod = _load_module("discord_bot_quota", SRC_DIR / "discord_bot" / "quota.py")
+    _filter_mod = _load_module("discord_bot_content_filter", SRC_DIR / "discord_bot" / "content_filter.py")
     InstanceLock = _lock_mod.InstanceLock
     InstanceLockError = _lock_mod.InstanceLockError
     token_fingerprint = _lock_mod.token_fingerprint
     DailyQuotaExceeded = _quota_mod.DailyQuotaExceeded
     GlobalRateLimitExceeded = _quota_mod.GlobalRateLimitExceeded
     QuotaTracker = _quota_mod.QuotaTracker
+    SEXUAL_REFUSAL_MESSAGE = _filter_mod.SEXUAL_REFUSAL_MESSAGE
+    is_sexual_query = _filter_mod.is_sexual_query
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -218,6 +225,20 @@ class QuotaAndLockTests(unittest.TestCase):
             self.assertEqual(waited_tts, 0.0)
             waited_tts_second = asyncio.run(tracker.wait_and_reserve_tts(sleep_fn=fake_sleep))
             self.assertAlmostEqual(waited_tts_second, 45.0, places=2)
+
+    def test_sexual_content_filter(self) -> None:
+        self.assertTrue(is_sexual_query("¿Qué es el sexo?"))
+        self.assertTrue(is_sexual_query("Quiero hablar de cosas sexuales"))
+        self.assertTrue(is_sexual_query("pasame nudes"))
+        self.assertTrue(is_sexual_query("vamos a coger"))
+        self.assertTrue(is_sexual_query("mira este porno"))
+        self.assertFalse(is_sexual_query("Hola cómo estás"))
+        self.assertFalse(is_sexual_query("¿Quién descubrió América?"))
+        self.assertFalse(is_sexual_query("¿Cómo se juega al ajedrez?"))
+        self.assertEqual(
+            SEXUAL_REFUSAL_MESSAGE,
+            "No te puedo contestar esto, está fuera de mis planteos. Yo sirvo solamente para aprender y para jugar por si quieren preguntarme cosas, pero nada de lo sexual.",
+        )
 
 
 if __name__ == "__main__":

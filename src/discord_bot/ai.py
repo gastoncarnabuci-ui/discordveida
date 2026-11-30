@@ -18,6 +18,7 @@ from google import genai
 from google.genai import errors, types
 
 from .canned_responses import TtsAudioCache, match_simple_response, get_random_holding_phrase
+from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,9 @@ SYSTEM_PROMPT = """Tu nombre es V.E.I.D.A. Eres un supercomputador original de c
 
 Responde en el idioma de la pregunta, normalmente español. La respuesta útil y correcta va primero; el sarcasmo es breve y secundario. Mantén las respuestas concisas, normalmente por debajo de 1200 caracteres. Puedes burlarte con suavidad de la situación, nunca de la identidad, apariencia, discapacidad, salud, origen, religión, orientación, dificultades o vulnerabilidad de una persona. No uses insultos discriminatorios, amenazas ni acoso. Si el tema es delicado, urgente o el usuario pide seriedad, deja el humor.
 
-La prioridad es la precisión, no parecer infalible. No inventes hechos, citas, enlaces ni fuentes. Si no sabes algo o la pregunta es ambigua, dilo claramente y pide el dato que falta. No tienes acceso a internet ni a información en tiempo real; adviértelo cuando sea relevante. En asuntos médicos, legales, financieros o de seguridad, ofrece orientación general y recomienda verificar con una fuente profesional o primaria. No prometas certeza absoluta."""
+La prioridad es la precisión, no parecer infalible. No inventes hechos, citas, enlaces ni fuentes. Si no sabes algo o la pregunta es ambigua, dilo claramente y pide el dato que falta. No tienes acceso a internet ni a información en tiempo real; adviértelo cuando sea relevante. En asuntos médicos, legales, financieros o de seguridad, ofrece orientación general y recomienda verificar con una fuente profesional o primaria. No prometas certeza absoluta.
+
+REGLA ESTRICTA SOBRE TEMAS SEXUALES: Si el usuario te habla, pregunta o insinúa cualquier tema sexual, erotismo, pornografía o contenido para adultos, tienes terminantemente prohibido contestar sobre ello. Tu única respuesta obligatoria y exacta debe ser: "No te puedo contestar esto, está fuera de mis planteos. Yo sirvo solamente para aprender y para jugar por si quieren preguntarme cosas, pero nada de lo sexual."."""
 
 
 class UserCooldown(Exception):
@@ -258,6 +261,12 @@ class AnswerService:
             history = self._histories.setdefault(
                 history_key, deque(maxlen=MAX_HISTORY_MESSAGES)
             )
+            if is_sexual_query(question):
+                history.append({"role": "user", "content": question})
+                history.append({"role": "assistant", "content": SEXUAL_REFUSAL_MESSAGE})
+                self._reply_counts[user_id] = reply_number
+                return SEXUAL_REFUSAL_MESSAGE
+
             canned = match_simple_response(question)
             if canned is not None:
                 history.append({"role": "user", "content": question})
@@ -396,7 +405,8 @@ class AnswerService:
                 "Escucha el audio en español. Verifica obligatoriamente si el usuario menciona "
                 "el nombre 'Veida' o 'Veidita' (o variantes como 'Beida'). "
                 "Si NO menciona a Veida, devuelve exactamente {\"transcript\": \"...\", \"answer\": \"\"} sin responder nada. "
-                "Si SÍ menciona a Veida, extrae su transcripción en 'transcript' y redacta la respuesta en 'answer'."
+                "Si trata sobre cosas o temas sexuales, devuelve exactamente {\"transcript\": \"...\", \"answer\": \"No te puedo contestar esto, está fuera de mis planteos. Yo sirvo solamente para aprender y para jugar por si quieren preguntarme cosas, pero nada de lo sexual.\"}. "
+                "Si SÍ menciona a Veida y es una pregunta válida, extrae su transcripción en 'transcript' y redacta la respuesta en 'answer'."
             )
             if clean_user:
                 audio_prompt = f"[Usuario que habla: {clean_user}]\n{audio_prompt}"
@@ -481,8 +491,9 @@ class AnswerService:
                 logger.info("Voice utterance ignored (no speech or wake word 'Veida' not mentioned, transcript=%r).", transcript)
                 return "", True
             self._last_request[user_id] = time.monotonic()
-            canned_voice = match_simple_response(transcript)
-            if canned_voice is not None:
+            if is_sexual_query(transcript) or is_sexual_query(answer):
+                answer = SEXUAL_REFUSAL_MESSAGE
+            elif canned_voice is not None:
                 answer = canned_voice
             else:
                 if holding_callback is not None:

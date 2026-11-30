@@ -13,6 +13,7 @@ from discord.http import Route
 
 from .ai import AnswerService, UserCooldown
 from .canned_responses import PreRecordedResponseManager
+from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .insult_logger import log_insult
@@ -484,6 +485,15 @@ def build_bot(
     @app_commands.describe(pregunta="Tu pregunta (máximo 1500 caracteres)")
     async def preguntar(interaction: discord.Interaction, pregunta: str) -> None:
         user_name = resolve_user_name(interaction.user)
+        if is_sexual_query(pregunta):
+            addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed_answer),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await speak_if_connected(interaction.guild_id, addressed_answer)
+            return
+
         prerecorded = prerecorded_responses.match(pregunta)
         if prerecorded is not None:
             addressed_answer = format_user_reply(user_name, prerecorded)
@@ -1003,8 +1013,6 @@ def build_bot(
             )
         question = question.strip()
 
-        insult_roast = await _handle_insult_penalty(message, question, answer_service)
-
         lower_q = question.lower()
         starts_with_veida = False
         for prefix in ("veida", "veidita", "beida"):
@@ -1030,6 +1038,23 @@ def build_bot(
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+
+        if is_sexual_query(question):
+            addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await message.reply(
+                format_reply(addressed_answer),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if message.guild is not None:
+                await speak_if_connected(
+                    message.guild.id,
+                    addressed_answer,
+                    fallback_channel=message.channel,
+                )
+            return
+
+        insult_roast = await _handle_insult_penalty(message, question, answer_service)
 
         prerecorded = prerecorded_responses.match(question)
         if prerecorded is not None:
