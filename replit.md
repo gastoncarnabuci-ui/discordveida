@@ -19,7 +19,6 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 - La escucha (`/escuchar`) es la que más consume: cada frase que pasa el filtro es una llamada.
 - Cupo global de escucha: 3 solicitudes por minuto (`voice_input.py`), mínimo de frase 1.5 s.
 - Cuota diaria persistente (`data/gemini_quota.json`): reinicio a medianoche en `America/Los_Angeles`.
-
 ## Estado de la voz (abierto)
 
 - La conexión de voz se completa, pero la sesión DAVE nunca llega a `ready=True`. El gateway manda `SESSION_DESCRIPTION` (versión 1), y los commits MLS (op 29) se procesan sin error, pero no llega `MLS_WELCOME` (op 30).
