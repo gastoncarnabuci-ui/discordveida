@@ -8,6 +8,7 @@ dependencies = [
     "discord-ext-voice-recv-dave @ git+https://github.com/Boschaynamo/discord-ext-voice-recv-dave.git@f19aff9e5832d79dd93c192edef9e251f549ebe4",
     "discord-py[voice]>=2.7.1",
     "google-genai>=3.3.0",
+    "pynacl>=1.6.2",
 ]
 
 [project.scripts]
@@ -16,6 +17,11 @@ discord-answers-bot = "discord_bot.bot:main"
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv]
+override-dependencies = [
+    "pynacl>=1.6.2",
+]
 
 [tool.uv.build-backend]
 module-name = "discord_bot"
