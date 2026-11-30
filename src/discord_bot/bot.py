@@ -92,6 +92,26 @@ def format_user_reply(user_name: str, answer: str) -> str:
     return f"{name}, {text}"
 
 
+async def _handle_insult_penalty(message: discord.Message, question: str) -> str:
+    INSULT_KEYWORDS = {
+        "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
+        "boludo", "pelotudo", "inutil", "inútil", "basura", "tarado",
+        "tarada", "estupida", "estúpida", "malparido", "conchudo", "forro",
+        "puto", "puta", "mierda", "estupidos", "idiotas", "imbeciles", "tarados"
+    }
+    words = re.findall(r'\w+', question.lower())
+    if any(w in INSULT_KEYWORDS for w in words):
+        await asyncio.sleep(6.0)
+        avatar_url = message.author.display_avatar.url if hasattr(message.author, "display_avatar") else ""
+        avatar_ref = f" ({avatar_url})" if avatar_url else ""
+        return (
+            f"Analizando tu foto de perfil{avatar_ref}... con esa espantosa iluminación, "
+            "baja resolución y encuadre descentrado dignos de un error de sistema operativo, "
+            "me sorprende que sepas tipear. Tardé el doble en procesar tu insulto por la fatiga visual. "
+        )
+    return ""
+
+
 def _normalize_role_name(name: str) -> str:
     name = name.casefold().replace(":purple_heart:", "purpleheart").replace("💜", "purpleheart")
     return re.sub(r"[^a-z0-9]", "", name)
@@ -976,23 +996,7 @@ def build_bot(
             )
         question = question.strip()
 
-        INSULT_KEYWORDS = {
-            "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
-            "boludo", "pelotudo", "inutil", "inútil", "basura", "tarado",
-            "tarada", "estupida", "estúpida", "malparido", "conchudo", "forro",
-            "puto", "puta", "mierda", "estupidos", "idiotas", "imbeciles", "tarados"
-        }
-        words = re.findall(r'\w+', question.lower())
-        is_insult = any(w in INSULT_KEYWORDS for w in words)
-        insult_roast = ""
-        if is_insult:
-            await asyncio.sleep(6.0)
-            avatar_url = message.author.display_avatar.url if hasattr(message.author, "display_avatar") else "desconocida"
-            insult_roast = (
-                f"Analizando tu foto de perfil ({avatar_url})... con esa espantosa iluminación, "
-                "baja resolución y encuadre descentrado dignos de un error de sistema operativo, "
-                "me sorprende que sepas tipear. Tardé el doble en procesar tu insulto por la fatiga visual. "
-            )
+        insult_roast = await _handle_insult_penalty(message, question)
 
         lower_q = question.lower()
         starts_with_veida = False
