@@ -101,6 +101,13 @@ function getQuotaState(bucket: ModelQuotaBucket): {
   return { bannerState: "nominal", label: "Available", textClass: "state-text-nominal" };
 }
 
+export interface InsultLogEntry {
+  user_id: string;
+  username: string;
+  insult: string;
+  timestamp: string;
+}
+
 export function BotStatusDashboard({
   initialData = null,
   endpoint = "/api/bot-status",
@@ -112,11 +119,32 @@ export function BotStatusDashboard({
   const [error, setError] = useState<string>("");
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [configFilter, setConfigFilter] = useState<ConfigFilter>("all");
+  const [insults, setInsults] = useState<InsultLogEntry[]>([]);
   const hasSnapshotRef = useRef<boolean>(Boolean(initialData));
 
   useEffect(() => {
     hasSnapshotRef.current = Boolean(snapshot);
   }, [snapshot]);
+
+  const loadInsults = useCallback(async () => {
+    try {
+      const res = await fetch("/api/insults-log", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.insults)) {
+          setInsults(data.insults);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInsults();
+    const timer = setInterval(() => { void loadInsults(); }, 10000);
+    return () => clearInterval(timer);
+  }, [loadInsults]);
 
   const loadStatus = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -607,6 +635,39 @@ export function BotStatusDashboard({
               ))}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      <section className="panel" aria-label="Insults and Offenders Log">
+        <div className="section-header">
+          <h3 className="section-title">Insults &amp; Offenders Log</h3>
+          <span className="section-meta mono-nums">{insults.length} recorded insult(s)</span>
+        </div>
+        <div className="table-wrap">
+          {insults.length === 0 ? (
+            <p className="status-desc" style={{ padding: "1rem" }}>No insults recorded yet. Users are behaving (for now).</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Username</th>
+                  <th>User ID</th>
+                  <th>Exact Insult</th>
+                </tr>
+              </thead>
+              <tbody>
+                {insults.map((entry, idx) => (
+                  <tr key={`${entry.user_id}-${idx}`}>
+                    <td className="mono-nums">{formatShortTime(entry.timestamp)}</td>
+                    <td><strong>{entry.username}</strong></td>
+                    <td className="mono-nums"><code>{entry.user_id}</code></td>
+                    <td>{entry.insult}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </section>
     </div>

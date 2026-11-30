@@ -15,6 +15,7 @@ from .ai import AnswerService, UserCooldown
 from .canned_responses import PreRecordedResponseManager
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
+from .insult_logger import log_insult
 from .reactions import MessageReactionService
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
@@ -101,6 +102,7 @@ async def _handle_insult_penalty(message: discord.Message, question: str, answer
     }
     words = re.findall(r'\w+', question.lower())
     if any(w in INSULT_KEYWORDS for w in words):
+        log_insult(message.author.id, message.author.name, question)
         logger.warning(
             "¡INSULTO DETECTADO! Usuario: %s (ID: %s) dijo: %r",
             message.author,

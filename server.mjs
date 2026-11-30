@@ -60,6 +60,18 @@ async function readDiagnosticSnapshot() {
   }
 }
 
+async function readInsultsLog() {
+  const logPath = path.resolve(ROOT_DIR, "data/insults_log.json");
+  try {
+    const raw = await fs.readFile(logPath, "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed.insults) ? parsed.insults : [];
+  } catch (error) {
+    if (error && error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
 function getEnvStatus() {
   return [
     ["DISCORD_BOT_TOKEN", Boolean(process.env.DISCORD_BOT_TOKEN)],
@@ -143,6 +155,16 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "no-store",
       });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (req.method === "GET" && url === "/api/insults-log") {
+      const insults = await readInsultsLog();
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ insults }));
       return;
     }
 
