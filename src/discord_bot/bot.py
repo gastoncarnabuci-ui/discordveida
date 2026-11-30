@@ -92,7 +92,7 @@ def format_user_reply(user_name: str, answer: str) -> str:
     return f"{name}, {text}"
 
 
-async def _handle_insult_penalty(message: discord.Message, question: str) -> str:
+async def _handle_insult_penalty(message: discord.Message, question: str, answer_service: AnswerService) -> str:
     INSULT_KEYWORDS = {
         "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
         "boludo", "pelotudo", "inutil", "inútil", "basura", "tarado",
@@ -101,13 +101,18 @@ async def _handle_insult_penalty(message: discord.Message, question: str) -> str
     }
     words = re.findall(r'\w+', question.lower())
     if any(w in INSULT_KEYWORDS for w in words):
+        logger.warning(
+            "¡INSULTO DETECTADO! Usuario: %s (ID: %s) dijo: %r",
+            message.author,
+            message.author.id,
+            question,
+        )
         await asyncio.sleep(6.0)
         avatar_url = message.author.display_avatar.url if hasattr(message.author, "display_avatar") else ""
-        avatar_ref = f" ({avatar_url})" if avatar_url else ""
+        ai_critique = await answer_service.critique_avatar(avatar_url)
         return (
-            f"Analizando tu foto de perfil{avatar_ref}... con esa espantosa iluminación, "
-            "baja resolución y encuadre descentrado dignos de un error de sistema operativo, "
-            "me sorprende que sepas tipear. Tardé el doble en procesar tu insulto por la fatiga visual. "
+            f"Analizando tu foto de perfil... {ai_critique} "
+            "Me sorprende que sepas tipear. Tardé el doble en procesar tu insulto por la fatiga visual. "
         )
     return ""
 
@@ -996,7 +1001,7 @@ def build_bot(
             )
         question = question.strip()
 
-        insult_roast = await _handle_insult_penalty(message, question)
+        insult_roast = await _handle_insult_penalty(message, question, answer_service)
 
         lower_q = question.lower()
         starts_with_veida = False

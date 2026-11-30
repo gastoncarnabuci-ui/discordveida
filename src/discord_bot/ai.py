@@ -565,6 +565,47 @@ class AnswerService:
             self._quota.release_tts()
             raise
 
+    async def critique_avatar(self, avatar_url: str) -> str:
+        """Use Gemini vision to analyze an avatar image and generate a witty critique of a visual flaw."""
+        if not avatar_url:
+            return "con esa espantosa iluminación y baja resolución dignas de un error de sistema,"
+        try:
+            import urllib.request
+            loop = asyncio.get_running_loop()
+            def download():
+                req = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    return resp.read()
+            image_bytes = await loop.run_in_executor(None, download)
+
+            response = await self._generate_content_with_retry(
+                model=self.model,
+                contents=[
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=(
+                                    "Analiza la imagen de este avatar de usuario de Discord. "
+                                    "Describe en una sola frase corta, con un tono muy sarcástico y tecnológico de superordenador "
+                                    "(como V.E.I.D.A), un defecto visual divertido o exagerado de su foto (ej. iluminación pésima, "
+                                    "píxeles corruptos, ángulo torcido, expresión extraña). Sé ingenioso y mordaz. "
+                                    "Devuelve únicamente la crítica sin comillas."
+                                )
+                            ),
+                            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                        ],
+                    )
+                ],
+                config=types.GenerateContentConfig(max_output_tokens=150),
+            )
+            critique = (response.text or "").strip()
+            if critique:
+                return critique
+        except Exception as error:
+            logger.debug("Could not analyze avatar with Gemini vision: %s", error)
+        return "con esa pésima iluminación y resolución dignas de un error de sistema,"
+
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aio.aclose()
