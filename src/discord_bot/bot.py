@@ -95,6 +95,35 @@ def format_user_reply(user_name: str, answer: str) -> str:
     return f"{name}, {text}"
 
 
+PREFIX_PATTERNS = [
+    r"^preguntar\s+",
+    r"^pregunta\s+",
+    r"^decime\s+qué\s+es\s+",
+    r"^decime\s+que\s+es\s+",
+]
+
+
+def extraer_consulta(contenido: str, bot_id: int) -> str | None:
+    # 1. Verifica que el bot haya sido mencionado
+    mencion = rf"<@!?{bot_id}>"
+    if not re.search(mencion, contenido):
+        return None
+
+    # 2. Quita la mención y limpia espacios extra
+    texto = re.sub(mencion, "", contenido).strip()
+    if not texto:
+        return ""
+
+    # 3. Si empieza con un prefijo tipo "preguntar ...", lo normaliza
+    texto_limpio = texto
+    for patron in PREFIX_PATTERNS:
+        if re.match(patron, texto_limpio, flags=re.IGNORECASE):
+            texto_limpio = re.sub(patron, "", texto_limpio, flags=re.IGNORECASE).strip()
+            break
+
+    return texto_limpio
+
+
 async def _handle_insult_penalty(message: discord.Message, question: str, answer_service: AnswerService) -> str:
     INSULT_KEYWORDS = {
         "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
@@ -1026,25 +1055,19 @@ def build_bot(
             return
 
         user_name = resolve_user_name(message.author)
-        question = message.content
         if is_mentioned:
-            question = question.replace(f"<@{bot.user.id}>", "").replace(
-                f"<@!{bot.user.id}>", ""
-            )
-        question = question.strip()
-
-        lower_q = question.lower()
-        starts_with_veida = False
-        for prefix in ("veida", "veidita", "beida"):
-            if lower_q == prefix or lower_q.startswith(prefix + " ") or lower_q.startswith(prefix + ", ") or lower_q.startswith(prefix + ": "):
-                starts_with_veida = True
-                if lower_q == prefix:
-                    question = ""
-                else:
-                    question = question[len(prefix):].lstrip(" ,:.-!¡¿?").strip()
-                break
-
-        if not starts_with_veida:
+            question = extraer_consulta(message.content, bot.user.id)
+            if question is None:
+                return
+        elif replied_to_bot:
+            content_cleaned = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+            texto_limpio = content_cleaned
+            for patron in PREFIX_PATTERNS:
+                if re.match(patron, texto_limpio, flags=re.IGNORECASE):
+                    texto_limpio = re.sub(patron, "", texto_limpio, flags=re.IGNORECASE).strip()
+                    break
+            question = texto_limpio
+        else:
             return
 
         if not question:
