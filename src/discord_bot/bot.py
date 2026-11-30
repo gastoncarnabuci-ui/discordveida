@@ -953,6 +953,21 @@ def build_bot(
         if not is_mentioned and not replied_to_bot:
             return
 
+        ignore_users_raw = os.getenv("IGNORE_USERS", "")
+        ignore_channels_raw = os.getenv("IGNORE_CHANNELS", "")
+        ignored_users = {u.strip().casefold() for u in ignore_users_raw.split(",") if u.strip()}
+        ignored_channels = {c.strip().casefold() for c in ignore_channels_raw.split(",") if c.strip()}
+
+        author_id_str = str(message.author.id)
+        author_name = message.author.name.casefold()
+        channel_id_str = str(message.channel.id)
+        channel_name = getattr(message.channel, "name", "").casefold()
+
+        if author_id_str in ignored_users or author_name in ignored_users:
+            return
+        if channel_id_str in ignored_channels or channel_name in ignored_channels:
+            return
+
         user_name = resolve_user_name(message.author)
         question = message.content
         if is_mentioned:
@@ -960,6 +975,39 @@ def build_bot(
                 f"<@!{bot.user.id}>", ""
             )
         question = question.strip()
+
+        INSULT_KEYWORDS = {
+            "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
+            "boludo", "pelotudo", "inutil", "inútil", "basura", "tarado",
+            "tarada", "estupida", "estúpida", "malparido", "conchudo", "forro",
+            "puto", "puta", "mierda", "estupidos", "idiotas", "imbeciles", "tarados"
+        }
+        words = re.findall(r'\w+', question.lower())
+        is_insult = any(w in INSULT_KEYWORDS for w in words)
+        insult_roast = ""
+        if is_insult:
+            await asyncio.sleep(6.0)
+            avatar_url = message.author.display_avatar.url if hasattr(message.author, "display_avatar") else "desconocida"
+            insult_roast = (
+                f"Analizando tu foto de perfil ({avatar_url})... con esa espantosa iluminación, "
+                "baja resolución y encuadre descentrado dignos de un error de sistema operativo, "
+                "me sorprende que sepas tipear. Tardé el doble en procesar tu insulto por la fatiga visual. "
+            )
+
+        lower_q = question.lower()
+        starts_with_veida = False
+        for prefix in ("veida", "veidita", "beida"):
+            if lower_q == prefix or lower_q.startswith(prefix + " ") or lower_q.startswith(prefix + ", ") or lower_q.startswith(prefix + ": "):
+                starts_with_veida = True
+                if lower_q == prefix:
+                    question = ""
+                else:
+                    question = question[len(prefix):].lstrip(" ,:.-!¡¿?").strip()
+                break
+
+        if not starts_with_veida:
+            return
+
         if not question:
             empty_reply = format_user_reply(
                 user_name,
@@ -974,7 +1022,8 @@ def build_bot(
 
         prerecorded = prerecorded_responses.match(question)
         if prerecorded is not None:
-            addressed_answer = format_user_reply(user_name, prerecorded)
+            final_prerecorded = (insult_roast + prerecorded) if insult_roast else prerecorded
+            addressed_answer = format_user_reply(user_name, final_prerecorded)
             await message.reply(
                 format_reply(addressed_answer),
                 mention_author=False,
@@ -998,6 +1047,9 @@ def build_bot(
                 )
             except UserCooldown:
                 answer = "Dame un instante antes de la siguiente pregunta. Mis circuitos no son una ventanilla de atención."
+
+        if insult_roast:
+            answer = insult_roast + answer
 
         addressed_answer = format_user_reply(user_name, answer)
         await message.reply(
