@@ -75,15 +75,19 @@ onlyBuiltDependencies:
   - unrs-resolver
 
 overrides:
-  "proxy-addr@^2": "^2.0.8"
-  "source-map-js@^1": "^1.2.2"
-  "fast-uri@^3": "^3.1.9"
-  "brace-expansion@^5": "^5.0.12"
-  "body-parser@^2": "^2.4.0"
-  "qs@^6": "^6.17.1"
+  proxy-addr: "^2.0.8"
+  source-map-js: "^1.2.2"
+  fast-uri: "^3.1.9"
+  brace-expansion: "^5.0.12"
+  body-parser: "^2.4.0"
+  qs: "^6.17.1"
+  "@scalar/json-magic@0.16.1>undici": "^7.30.2"
+  "orval>@scalar/json-magic>undici": "^7.30.2"
+  "@scalar/openapi-parser>@scalar/json-magic>undici": "^8.14.0"
+  "undici@7.29.1": "^7.30.2"
+  "undici@7.30.1": "^7.30.2"
   "undici@^7": "^7.30.2"
   "undici@^8": "^8.14.0"
-  "zod@^4": "^4.6.7"
   zod: "^4.6.7"
   # replit uses linux-x64 only, we can exclude all other platforms
   "esbuild>@esbuild/darwin-arm64": "-"
