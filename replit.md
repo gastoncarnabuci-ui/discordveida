@@ -13,11 +13,12 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 
 ## Modelos y cuota
 
-- Texto: `gemini-4-hydrogen`. Voz (TTS): `gemini-3.8-flash-tts`.
-- Plan gratuito: texto 5 RPM / 20 RPD; voz 3 RPM / 10 RPD (por proyecto, no por clave).
+- Texto: `gemini-3.1-flash-lite` (fallback: `gemini-4-hydrogen`). Voz (TTS): `gemini-3.8-flash-lite-tts` (fallback: `gemini-3.8-flash-tts`).
+- Plan gratuito: 5 RPM texto / 5 RPM voz (aislados); límites diarios `DAILY_TEXT_LIMIT` (default 20), `DAILY_TTS_LIMIT` (default 10).
+- Intervalos de rate-pacing en capa gratuita: `DEFAULT_TEXT_INTERVAL_SECONDS = 35.0` s y `DEFAULT_TTS_INTERVAL_SECONDS = 35.0` s (ambos en 35 s, no 45 s).
 - La escucha (`/escuchar`) es la que más consume: cada frase que pasa el filtro es una llamada.
 - Cupo global de escucha: 3 solicitudes por minuto (`voice_input.py`), mínimo de frase 1.5 s.
-- Cuota diaria persistente (`data/gemini_quota.json`): `DAILY_TEXT_LIMIT` (default 20), `DAILY_TTS_LIMIT` (default 10), `GEMINI_RPM_LIMIT` (default 5), reinicio a medianoche en `America/Los_Angeles`.
+- Cuota diaria persistente (`data/gemini_quota.json`): reinicio a medianoche en `America/Los_Angeles`.
 
 ## Estado de la voz (abierto)
 

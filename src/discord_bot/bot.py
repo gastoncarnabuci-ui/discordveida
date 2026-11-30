@@ -17,6 +17,7 @@ from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .insult_logger import log_insult
+from .presence_audio import get_or_create_presence_audio
 from .reactions import MessageReactionService
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
@@ -362,6 +363,21 @@ def build_bot(
             )
         return False
 
+    async def play_presence_announcement(
+        guild_id: int | None,
+        *,
+        fallback_channel: object | None = None,
+    ) -> bool:
+        if guild_id is None:
+            return False
+        text, audio_bytes = get_or_create_presence_audio()
+        return await voice_output.enqueue(
+            guild_id,
+            text,
+            fallback_channel=fallback_channel,
+            audio_bytes=audio_bytes,
+        )
+
     async def _maybe_react_to_message(message: discord.Message) -> None:
         add_reaction = getattr(message, "add_reaction", None)
         if not callable(add_reaction):
@@ -563,6 +579,10 @@ def build_bot(
             message = f"Me conecté a {member.voice.channel.mention}."
             if not announced:
                 message += " No pude publicar el aviso en #general; revisa mis permisos."
+            await play_presence_announcement(
+                guild.id,
+                fallback_channel=interaction.channel or _announcement_channel(guild),
+            )
         else:
             message = "Ya estoy en ese canal de voz."
         await interaction.followup.send(message, ephemeral=True)

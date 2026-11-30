@@ -21,7 +21,7 @@ class VoiceOutput:
     def __init__(self, bot: commands.Bot, answer_service: AnswerService) -> None:
         self._bot = bot
         self._answer_service = answer_service
-        self._queues: dict[int, asyncio.Queue[tuple[str, Any | None]]] = {}
+        self._queues: dict[int, asyncio.Queue[tuple[str, Any | None, bytes | None]]] = {}
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._closing = False
 
@@ -31,6 +31,7 @@ class VoiceOutput:
         text: str,
         *,
         fallback_channel: Any | None = None,
+        audio_bytes: bytes | None = None,
     ) -> bool:
         if self._closing:
             return False
@@ -43,7 +44,7 @@ class VoiceOutput:
             logger.warning("Voice speech queue is full for a guild.")
             return False
 
-        queue.put_nowait((text, fallback_channel))
+        queue.put_nowait((text, fallback_channel, audio_bytes))
         worker = self._workers.get(guild_id)
         if worker is None or worker.done():
             self._workers[guild_id] = asyncio.create_task(
@@ -73,12 +74,17 @@ class VoiceOutput:
     async def _play_queue(
         self,
         guild_id: int,
-        queue: asyncio.Queue[tuple[str, Any | None]],
+        queue: asyncio.Queue[tuple[str, Any | None, bytes | None]],
     ) -> None:
         current_task = asyncio.current_task()
         try:
             while not queue.empty():
-                text, fallback_channel = await queue.get()
+                item = await queue.get()
+                if len(item) == 3:
+                    text, fallback_channel, preloaded_audio = item
+                else:
+                    text, fallback_channel = item  # type: ignore[assignment]
+                    preloaded_audio = None
                 try:
                     guild = self._bot.get_guild(guild_id)
                     voice_client = guild.voice_client if guild is not None else None
@@ -116,25 +122,29 @@ class VoiceOutput:
                             )
                             continue
 
-                    logger.info("Synthesizing TTS speech (%d chars).", len(text))
-                    try:
-                        audio = await self._answer_service.synthesize_speech(text)
-                    except DailyQuotaExceeded as error:
-                        logger.warning("TTS daily quota exhausted: %s", error)
-                        await self._send_text_fallback(
-                            fallback_channel,
-                            text,
-                            "Cuota diaria de voz TTS agotada",
-                        )
-                        continue
-                    except GlobalRateLimitExceeded as error:
-                        logger.warning("Gemini global RPM reached during TTS: %s", error)
-                        await self._send_text_fallback(
-                            fallback_channel,
-                            text,
-                            "Límite por minuto de Gemini alcanzado para voz",
-                        )
-                        continue
+                    if preloaded_audio is not None and len(preloaded_audio) >= 12 and preloaded_audio[:4] == b"RIFF":
+                        logger.info("Using preloaded/pre-recorded audio (%d bytes) for voice playback.", len(preloaded_audio))
+                        audio = preloaded_audio
+                    else:
+                        logger.info("Synthesizing TTS speech (%d chars).", len(text))
+                        try:
+                            audio = await self._answer_service.synthesize_speech(text)
+                        except DailyQuotaExceeded as error:
+                            logger.warning("TTS daily quota exhausted: %s", error)
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                "Cuota diaria de voz TTS agotada",
+                            )
+                            continue
+                        except GlobalRateLimitExceeded as error:
+                            logger.warning("Gemini global RPM reached during TTS: %s", error)
+                            await self._send_text_fallback(
+                                fallback_channel,
+                                text,
+                                "Límite por minuto de Gemini alcanzado para voz",
+                            )
+                            continue
 
                     if not audio:
                         logger.warning("TTS synthesis returned empty audio.")
