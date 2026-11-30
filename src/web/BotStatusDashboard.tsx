@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export interface BotConnectionStatus {
-  status: "voice_active" | "process_online" | "stale" | "offline" | string;
+  status: "voice_active" | "process_online" | "offline" | string;
   label: string;
   processRunning: boolean;
   pid: number | null;
@@ -15,62 +15,9 @@ export interface BotConnectionStatus {
   daveProtocolVersion: number | null;
   daveEpoch: string | null;
   connectedUsers: number;
-  channelMembers?: number;
   hasSecretKey: boolean;
   hasWs: boolean;
-  voiceLatencyMs?: number | null;
-  gatewayLatencyMs?: number | null;
   lastUpdatedAt: string | null;
-  telemetrySource?: "remote_push" | "remote_pull" | "local_snapshot" | "offline" | string;
-  isStale?: boolean;
-  heartbeatAgeSeconds?: number | null;
-  remoteHost?: string | null;
-  uptimeSeconds?: number | null;
-  guildsCount?: number;
-}
-
-export interface RemoteServerTelemetry {
-  bot_online: boolean;
-  bot_user_id: string | null;
-  host: string | null;
-  pid: number | null;
-  uptime_seconds: number | null;
-  guilds_count: number;
-}
-
-export interface VoiceGatewayTelemetry {
-  connected: boolean;
-  listening: boolean;
-  connState: string;
-  hasWs: boolean;
-  hasSecretKey: boolean;
-  guildId: string | null;
-  channelId: string | null;
-  voiceLatencyMs: number | null;
-  gatewayLatencyMs: number | null;
-}
-
-export interface DaveEncryptionTelemetry {
-  protocolVersion: number;
-  downgraded: boolean;
-  sessionIsNone: boolean;
-  sessionReady: boolean;
-  sessionCanEncrypt: boolean;
-  sessionStatus: string | null;
-  sessionEpoch: string | null;
-  pendingTransitions: number[][];
-}
-
-export interface BotVoiceTelemetrySummary {
-  source: string;
-  isStale: boolean;
-  heartbeatAgeSeconds: number | null;
-  lastHeartbeatAt: string | null;
-  remoteServer: RemoteServerTelemetry;
-  voiceGateway: VoiceGatewayTelemetry;
-  dave: DaveEncryptionTelemetry;
-  connectedUserCount: number;
-  channelMemberCount: number;
 }
 
 export interface ModelQuotaBucket {
@@ -109,20 +56,17 @@ export interface BotEnvConfig {
   reactionProvider: string;
   ttsCacheEnabled: boolean;
   voicePriorityPauseReactions: boolean;
-  remoteTelemetryUrlConfigured?: boolean;
 }
 
 export interface BotCredentialsStatus {
   discordBotToken: boolean;
   geminiApiKey: boolean;
   geminiReactionsApiKey: boolean;
-  voiceTelemetryToken?: boolean;
 }
 
 export interface BotStatusSnapshot {
   fetchedAt: string;
   connection: BotConnectionStatus;
-  telemetry?: BotVoiceTelemetrySummary;
   dailyQuota: BotDailyQuota;
   rateLimits: BotRateLimits;
   envConfig: BotEnvConfig;
@@ -141,24 +85,6 @@ function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const idx = iso.indexOf("T");
   return idx >= 0 ? iso.slice(idx + 1, idx + 13) : iso;
-}
-
-function formatTelemetrySource(source: string | undefined, isStale: boolean | undefined): string {
-  if (source === "remote_push") return isStale ? "Remote Push (Stale)" : "Remote Push Live";
-  if (source === "remote_pull") return isStale ? "Remote Poll (Stale)" : "Remote Poll Live";
-  if (source === "local_snapshot") return "Local Runtime";
-  return "No Telemetry Signal";
-}
-
-function formatUptime(seconds: number | null | undefined): string {
-  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
-  const total = Math.max(0, Math.floor(seconds));
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hrs > 0) return `${hrs}h ${mins}m`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
 }
 
 function getQuotaState(bucket: ModelQuotaBucket): {
@@ -336,13 +262,6 @@ export function BotStatusDashboard({
         value: credentials.geminiReactionsApiKey ? "Configured" : "Sharing GEMINI_API_KEY",
         detail: "Separates emoji reaction budget when set",
       },
-      {
-        group: "credentials" as const,
-        key: "VOICE_TELEMETRY_TOKEN",
-        scope: "Remote Telemetry Auth",
-        value: credentials.voiceTelemetryToken ? "Configured" : "Not configured",
-        detail: "Protects /api/voice-telemetry ingestion from the remote bot",
-      },
     ];
 
     if (configFilter === "all") return rows;
@@ -364,7 +283,7 @@ export function BotStatusDashboard({
       <section className="status-banner" data-state="alert">
         <div>
           <h2 className="status-title">Bot Status Unavailable</h2>
-          <p className="status-desc">{error || "Unable to fetch bot status telemetry."}</p>
+          <p className="status-desc">{error || "Unable to fetch bot status."}</p>
         </div>
         <button type="button" className="btn btn-primary" onClick={() => void loadStatus()}>
           Retry Connection
@@ -373,40 +292,20 @@ export function BotStatusDashboard({
     );
   }
 
-  const { connection, telemetry, dailyQuota, rateLimits, envConfig } = snapshot;
+  const { connection, dailyQuota, rateLimits, envConfig } = snapshot;
   const textQuotaState = getQuotaState(dailyQuota.text);
   const ttsQuotaState = getQuotaState(dailyQuota.tts);
 
-  const telemetrySource = telemetry?.source ?? connection.telemetrySource;
-  const isStale = Boolean(telemetry?.isStale ?? connection.isStale);
-  const heartbeatAge = telemetry?.heartbeatAgeSeconds ?? connection.heartbeatAgeSeconds ?? null;
-  const gateway = telemetry?.voiceGateway;
-  const dave = telemetry?.dave;
-  const remoteHost = telemetry?.remoteServer?.host ?? connection.remoteHost ?? null;
-  const uptimeSeconds = telemetry?.remoteServer?.uptime_seconds ?? connection.uptimeSeconds ?? null;
-  const guildsCount = telemetry?.remoteServer?.guilds_count ?? connection.guildsCount ?? 0;
-  const connectedUserCount = telemetry?.connectedUserCount ?? connection.connectedUsers ?? 0;
-  const channelMemberCount = telemetry?.channelMemberCount ?? connection.channelMembers ?? 0;
-  const voiceLatencyMs = gateway?.voiceLatencyMs ?? connection.voiceLatencyMs ?? null;
-  const gatewayLatencyMs = gateway?.gatewayLatencyMs ?? connection.gatewayLatencyMs ?? null;
-  const hasWs = gateway?.hasWs ?? connection.hasWs;
-  const hasSecretKey = gateway?.hasSecretKey ?? connection.hasSecretKey;
-  const daveDowngraded = dave?.downgraded ?? false;
-  const pendingTransitionsCount = dave?.pendingTransitions?.length ?? 0;
-
-  const bannerState = isStale
-    ? "warning"
-    : connection.status === "voice_active" || connection.status === "process_online"
+  const bannerState =
+    connection.status === "voice_active" || connection.status === "process_online"
       ? "nominal"
       : "warning";
 
-  const sourceSummary = formatTelemetrySource(telemetrySource, isStale);
-  const ageSuffix = heartbeatAge !== null ? ` · Heartbeat ${heartbeatAge}s ago` : "";
   const bannerSummary = connection.voiceConnected
-    ? `${sourceSummary}${ageSuffix} · Guild ${connection.guildId ?? "—"} · Channel ${connection.channelId ?? "—"} · Users ${connectedUserCount} · DAVE ${connection.daveReady ? "Ready" : "Pending"}`
+    ? `Guild ${connection.guildId ?? "—"} · Channel ${connection.channelId ?? "—"} · Connected Users: ${connection.connectedUsers} · DAVE ${connection.daveReady ? "Ready" : "Pending"}`
     : connection.processRunning
-      ? `${sourceSummary}${ageSuffix} · Host ${remoteHost ?? "local"} (PID ${connection.pid ?? "—"}) · Gateway standby`
-      : "No active Discord bot heartbeat received locally or from /api/voice-telemetry.";
+      ? `Bot process running (PID ${connection.pid ?? "—"}) · Voice gateway idle`
+      : "No active Discord bot process or local voice runtime snapshot detected.";
 
   return (
     <div className="bot-status-dashboard">
@@ -449,16 +348,14 @@ export function BotStatusDashboard({
 
       <section className="kpi-grid" aria-label="Bot connection and quota summary">
         <div className="kpi-cell">
-          <div className="kpi-label">Voice Gateway &amp; DAVE</div>
+          <div className="kpi-label">Real-Time Connection</div>
           <div
             className={`kpi-value ${
-              isStale
-                ? "state-text-warning"
-                : connection.voiceConnected && connection.daveReady
+              connection.voiceConnected && connection.daveReady
+                ? "state-text-nominal"
+                : connection.processRunning
                   ? "state-text-nominal"
-                  : connection.processRunning
-                    ? "state-text-nominal"
-                    : "state-text-warning"
+                  : "state-text-warning"
             }`}
           >
             {connection.voiceConnected
@@ -471,7 +368,7 @@ export function BotStatusDashboard({
           </div>
           <div className="kpi-sub">
             Gateway: <span className="mono-nums">{connection.connState}</span> · Users:{" "}
-            <span className="mono-nums">{connectedUserCount}</span>
+            <span className="mono-nums">{connection.connectedUsers}</span>
           </div>
         </div>
 
@@ -597,45 +494,42 @@ export function BotStatusDashboard({
 
       <section className="panel" aria-label="Voice Gateway and DAVE Runtime">
         <div className="section-header">
-          <h3 className="section-title">Remote Telemetry &amp; Discord Voice Gateway</h3>
+          <h3 className="section-title">Live Connection &amp; Voice Gateway Runtime</h3>
           <span className="section-meta mono-nums">
-            {sourceSummary} ·{" "}
-            {connection.lastUpdatedAt
-              ? `Heartbeat ${formatShortTime(connection.lastUpdatedAt)}${heartbeatAge !== null ? ` (${heartbeatAge}s ago)` : ""}`
-              : "Endpoint: /api/voice-telemetry"}
+            Last voice update: {formatShortTime(connection.lastUpdatedAt)}
           </span>
         </div>
         <div className="kv-grid">
           <div className="kv-item">
-            <div className="kv-label">Remote Bot Server</div>
-            <div className={`kv-value ${connection.processRunning && !isStale ? "state-text-nominal" : "state-text-warning"}`}>
-              {connection.processRunning
-                ? `${remoteHost ?? "remote"} · Up ${formatUptime(uptimeSeconds)}`
-                : "Offline"}
+            <div className="kv-label">Bot Process</div>
+            <div className={`kv-value ${connection.processRunning ? "state-text-nominal" : "state-text-warning"}`}>
+              {connection.processRunning ? `Running (PID ${connection.pid ?? "—"})` : "Not detected locally"}
             </div>
           </div>
           <div className="kv-item">
-            <div className="kv-label">Discord Voice Gateway</div>
+            <div className="kv-label">Discord Voice</div>
             <div className={`kv-value ${connection.voiceConnected ? "state-text-nominal" : "state-text-warning"}`}>
               {connection.voiceConnected
-                ? `${connection.connState} (${hasWs ? "WS" : "No WS"} · ${hasSecretKey ? "Key OK" : "No Key"})`
+                ? `${connection.connState} (${connection.hasWs ? "WS" : "No WS"} · ${connection.hasSecretKey ? "Key OK" : "No Key"})`
                 : `Disconnected (${connection.connState})`}
             </div>
           </div>
           <div className="kv-item">
-            <div className="kv-label">DAVE E2EE Readiness</div>
-            <div className={`kv-value ${connection.daveReady ? "state-text-nominal" : "state-text-warning"}`}>
-              {connection.daveReady
-                ? `Ready · ${connection.daveCanEncrypt ? "Can Encrypt" : "Decrypt Only"}`
-                : pendingTransitionsCount > 0
-                  ? `Transitioning (${pendingTransitionsCount})`
-                  : daveDowngraded
-                    ? "Downgraded"
-                    : "Not Ready"}
+            <div className="kv-label">Voice Listening Sink</div>
+            <div className="kv-value">
+              {connection.voiceListening ? "Listening (/escuchar active)" : "Idle"}
             </div>
           </div>
           <div className="kv-item">
-            <div className="kv-label">DAVE Protocol &amp; Epoch</div>
+            <div className="kv-label">DAVE E2EE Decrypt</div>
+            <div className={`kv-value ${connection.daveReady ? "state-text-nominal" : "state-text-warning"}`}>
+              {connection.daveReady
+                ? `Ready (${connection.daveCanEncrypt ? "Encrypt + Decrypt" : "Decrypt Only"})`
+                : "Not Ready"}
+            </div>
+          </div>
+          <div className="kv-item">
+            <div className="kv-label">DAVE Epoch &amp; Protocol</div>
             <div className="kv-value">
               {connection.daveProtocolVersion !== null
                 ? `v${connection.daveProtocolVersion} · Epoch ${connection.daveEpoch ?? "—"}`
@@ -644,23 +538,7 @@ export function BotStatusDashboard({
           </div>
           <div className="kv-item">
             <div className="kv-label">Connected Voice Users</div>
-            <div className="kv-value">
-              {connectedUserCount}
-              {channelMemberCount > connectedUserCount ? ` (${channelMemberCount} in channel)` : ""}
-            </div>
-          </div>
-          <div className="kv-item">
-            <div className="kv-label">Listening &amp; Latency</div>
-            <div className="kv-value">
-              {connection.voiceListening ? "Listening (/escuchar)" : "Idle"}
-              {voiceLatencyMs !== null
-                ? ` · ${voiceLatencyMs} ms voice`
-                : gatewayLatencyMs !== null
-                  ? ` · ${gatewayLatencyMs} ms gw`
-                  : guildsCount > 0
-                    ? ` · ${guildsCount} guild(s)`
-                    : ""}
-            </div>
+            <div className="kv-value">{connection.connectedUsers}</div>
           </div>
         </div>
       </section>

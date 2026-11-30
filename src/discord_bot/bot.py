@@ -5,7 +5,6 @@ import copy
 import logging
 import os
 import re
-import time
 
 import discord
 from discord import app_commands
@@ -17,11 +16,6 @@ from .canned_responses import PreRecordedResponseManager
 from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .reactions import MessageReactionService
-from .telemetry import (
-    VoiceTelemetryHttpServer,
-    VoiceTelemetryPublisher,
-    build_voice_telemetry_payload,
-)
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
 from .voice_packet_diag import get_voice_packet_diagnostics
@@ -201,7 +195,6 @@ def build_bot(
     pending_voice_disconnects: dict[int, asyncio.Task[None]] = {}
     voice_state_monitors: dict[int, asyncio.Task[None]] = {}
     reaction_tasks: set[asyncio.Task[None]] = set()
-    started_at_mono = time.monotonic()
 
     class SarcasticBot(commands.Bot):
         async def setup_hook(self) -> None:
@@ -222,8 +215,6 @@ def build_bot(
                     "Could not update the application description (HTTP %s).",
                     error.status,
                 )
-            telemetry_http_server.start()
-            telemetry_publisher.start()
 
         async def close(self) -> None:
             pending_tasks = list(pending_voice_disconnects.values())
@@ -237,22 +228,12 @@ def build_bot(
             all_tasks = [*pending_tasks, *monitor_tasks, *active_reaction_tasks]
             if all_tasks:
                 await asyncio.gather(*all_tasks, return_exceptions=True)
-            await telemetry_publisher.stop()
-            telemetry_http_server.stop()
             await voice_output.close()
             await reaction_service.close()
             await answer_service.close()
             await super().close()
 
     bot = SarcasticBot(command_prefix="!", intents=intents)
-    telemetry_payload_factory = lambda: build_voice_telemetry_payload(
-        bot,
-        get_voice_packet_diagnostics(),
-        getattr(answer_service, "quota", None),
-        started_at_mono=started_at_mono,
-    )
-    telemetry_publisher = VoiceTelemetryPublisher(telemetry_payload_factory)
-    telemetry_http_server = VoiceTelemetryHttpServer(telemetry_payload_factory)
     voice_output = VoiceOutput(bot, answer_service)
     guild_voice_locks: dict[int, asyncio.Lock] = {}
 
@@ -337,7 +318,6 @@ def build_bot(
             monitor_task = start_voice_client_monitor(connected)
             if monitor_task is not None:
                 voice_state_monitors[guild.id] = monitor_task
-            telemetry_publisher.notify_now()
             return connected, True
 
     async def speak_if_connected(
@@ -392,6 +372,11 @@ def build_bot(
                     channel_id=guild_id,
                     audio_wav=audio_wav,
                     user_name=user_name,
+                    holding_callback=lambda text: speak_if_connected(
+                        guild_id,
+                        text,
+                        fallback_channel=fallback_channel,
+                    ),
                 )
             else:
                 answer = await answer_service.answer_audio(
@@ -460,7 +445,6 @@ def build_bot(
             await sync_guild_commands(guild)
         if bot.user is not None:
             logger.info("Connected as %s (ID: %s).", bot.user.name, bot.user.id)
-        telemetry_publisher.notify_now()
 
     @bot.event
     async def on_guild_join(guild: discord.Guild) -> None:
@@ -585,7 +569,6 @@ def build_bot(
         if monitor_task is not None:
             monitor_task.cancel()
         await guild.voice_client.disconnect(force=True)
-        telemetry_publisher.notify_now()
         await interaction.response.send_message(
             "Salí de la llamada. Qué silencio tan sospechoso.",
             ephemeral=True,
@@ -648,7 +631,6 @@ def build_bot(
             voice_client.listen(sink)
             voice_sinks[guild.id] = sink
             listening_channels[guild.id] = interaction.channel or _announcement_channel(guild)
-            telemetry_publisher.notify_now()
         except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
             await interaction.followup.send(
                 "No pude activar la escucha. Revisa permisos de voz del bot.",
@@ -712,7 +694,6 @@ def build_bot(
             voice_client.stop_listening()
         voice_sinks.pop(guild.id, None)
         listening_channels.pop(guild.id, None)
-        telemetry_publisher.notify_now()
         if was_listening:
             await announce_listening(
                 guild,
@@ -872,7 +853,6 @@ def build_bot(
             if monitor_task is not None:
                 monitor_task.cancel()
             await voice_client.disconnect(force=True)
-            telemetry_publisher.notify_now()
             logger.info(
                 "Disconnected from voice channel %s in guild %s because no Owners remain.",
                 current_channel.id,
@@ -894,10 +874,6 @@ def build_bot(
             return
         if before.channel == after.channel:
             return
-        active_vc = member.guild.voice_client
-        if active_vc is not None and active_vc.channel is not None:
-            if before.channel == active_vc.channel or after.channel == active_vc.channel:
-                telemetry_publisher.notify_now()
         if not _has_owner_role(member):
             return
 

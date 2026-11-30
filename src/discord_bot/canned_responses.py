@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 import unicodedata
+import random
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -16,6 +17,19 @@ DEFAULT_TTS_CACHE_DIR = "data/tts_cache"
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
 _MULTISPACE_RE = re.compile(r"\s+")
 _WAKE_WORDS = ("veida", "v e i d a")
+
+HOLDING_PHRASES = (
+    "Un momento, ahí te contesto.",
+    "Bancame que lo proceso...",
+    "Un segundo, no me apures tanto.",
+    "Déjame calcular semejante consulta.",
+    "Procesando en mi superordenador...",
+)
+
+
+def get_random_holding_phrase() -> str:
+    return random.choice(HOLDING_PHRASES)
+
 
 
 def normalize_simple_query(text: str) -> str:

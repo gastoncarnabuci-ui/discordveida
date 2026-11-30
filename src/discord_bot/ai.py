@@ -17,7 +17,7 @@ from typing import Any, Deque
 from google import genai
 from google.genai import errors, types
 
-from .canned_responses import TtsAudioCache, match_simple_response
+from .canned_responses import TtsAudioCache, match_simple_response, get_random_holding_phrase
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 
 logger = logging.getLogger(__name__)
@@ -366,6 +366,7 @@ class AnswerService:
         audio_wav: bytes,
         *,
         user_name: str | None = None,
+        holding_callback: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[str, bool]:
         """Understand one short voice utterance and return `(text, ok)`."""
         if not audio_wav:
@@ -392,9 +393,10 @@ class AnswerService:
             ]
             clean_user = (user_name or "").strip()
             audio_prompt = (
-                "Escucha el audio en español. Devuelve su transcripción "
-                "breve y responde a lo que dijo. No inventes palabras si "
-                "no se entiende. Responde en el mismo idioma."
+                "Escucha el audio en español. Verifica obligatoriamente si el usuario menciona "
+                "el nombre 'Veida' o 'Veidita' (o variantes como 'Beida'). "
+                "Si NO menciona a Veida, devuelve exactamente {\"transcript\": \"...\", \"answer\": \"\"} sin responder nada. "
+                "Si SÍ menciona a Veida, extrae su transcripción en 'transcript' y redacta la respuesta en 'answer'."
             )
             if clean_user:
                 audio_prompt = f"[Usuario que habla: {clean_user}]\n{audio_prompt}"
@@ -475,15 +477,19 @@ class AnswerService:
 
             transcript = str(parsed.get("transcript", "")).strip()
             answer = str(parsed.get("answer", "")).strip()
-            if not transcript:
-                logger.info("Gemini heard no intelligible speech in voice utterance for user %s.", user_id)
+            if not transcript or not answer:
+                logger.info("Voice utterance ignored (no speech or wake word 'Veida' not mentioned, transcript=%r).", transcript)
                 return "", True
             self._last_request[user_id] = time.monotonic()
             canned_voice = match_simple_response(transcript)
             if canned_voice is not None:
                 answer = canned_voice
-            if not answer:
-                return "No entendí bien la pregunta. ¿Puedes repetirla?", True
+            else:
+                if holding_callback is not None:
+                    try:
+                        await holding_callback(get_random_holding_phrase())
+                    except Exception as error:
+                        logger.warning("Could not play holding phrase: %s", error)
 
             history.append({"role": "user", "content": f"[Voz] {transcript}"})
             history.append({"role": "assistant", "content": answer})
