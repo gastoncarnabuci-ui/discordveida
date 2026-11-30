@@ -971,6 +971,10 @@ def build_bot(
                 _, entered = await join_voice_channel(member.guild, after.channel)
                 if entered:
                     await _announce_voice_join(member.guild, member, after.channel)
+                    await play_presence_announcement(
+                        member.guild.id,
+                        fallback_channel=_announcement_channel(member.guild),
+                    )
             except (discord.Forbidden, discord.ClientException, asyncio.TimeoutError):
                 logger.warning("Could not auto-join the voice channel for an Owners member.")
 
