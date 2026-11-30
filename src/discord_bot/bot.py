@@ -18,6 +18,12 @@ from .dave_voice import DaveVoiceRecvClient
 from .instance_lock import InstanceLock, InstanceLockError
 from .insult_logger import log_insult
 from .presence_audio import get_or_create_presence_audio
+from .query_parser import (
+    SHORT_QUERY_REPLY,
+    es_consulta_muy_corta,
+    extraer_consulta,
+    limpiar_prefijos_consulta,
+)
 from .reactions import MessageReactionService
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
@@ -93,35 +99,6 @@ def format_user_reply(user_name: str, answer: str) -> str:
     ):
         return text
     return f"{name}, {text}"
-
-
-PREFIX_PATTERNS = [
-    r"^preguntar\s+",
-    r"^pregunta\s+",
-    r"^decime\s+qué\s+es\s+",
-    r"^decime\s+que\s+es\s+",
-]
-
-
-def extraer_consulta(contenido: str, bot_id: int) -> str | None:
-    # 1. Verifica que el bot haya sido mencionado
-    mencion = rf"<@!?{bot_id}>"
-    if not re.search(mencion, contenido):
-        return None
-
-    # 2. Quita la mención y limpia espacios extra
-    texto = re.sub(mencion, "", contenido).strip()
-    if not texto:
-        return ""
-
-    # 3. Si empieza con un prefijo tipo "preguntar ...", lo normaliza
-    texto_limpio = texto
-    for patron in PREFIX_PATTERNS:
-        if re.match(patron, texto_limpio, flags=re.IGNORECASE):
-            texto_limpio = re.sub(patron, "", texto_limpio, flags=re.IGNORECASE).strip()
-            break
-
-    return texto_limpio
 
 
 async def _handle_insult_penalty(message: discord.Message, question: str, answer_service: AnswerService) -> str:
@@ -1062,15 +1039,13 @@ def build_bot(
         if is_mentioned:
             question = extraer_consulta(message.content, bot.user.id)
             if question is None:
-                return
+                stripped = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+                if stripped:
+                    return
+                question = ""
         elif replied_to_bot:
             content_cleaned = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
-            texto_limpio = content_cleaned
-            for patron in PREFIX_PATTERNS:
-                if re.match(patron, texto_limpio, flags=re.IGNORECASE):
-                    texto_limpio = re.sub(patron, "", texto_limpio, flags=re.IGNORECASE).strip()
-                    break
-            question = texto_limpio
+            question = limpiar_prefijos_consulta(content_cleaned)
         else:
             return
 
@@ -1107,6 +1082,22 @@ def build_bot(
         if prerecorded is not None:
             final_prerecorded = (insult_roast + prerecorded) if insult_roast else prerecorded
             addressed_answer = format_user_reply(user_name, final_prerecorded)
+            await message.reply(
+                format_reply(addressed_answer),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if message.guild is not None:
+                await speak_if_connected(
+                    message.guild.id,
+                    addressed_answer,
+                    fallback_channel=message.channel,
+                )
+            return
+
+        if es_consulta_muy_corta(question):
+            short_body = (insult_roast + SHORT_QUERY_REPLY) if insult_roast else SHORT_QUERY_REPLY
+            addressed_answer = format_user_reply(user_name, short_body)
             await message.reply(
                 format_reply(addressed_answer),
                 mention_author=False,

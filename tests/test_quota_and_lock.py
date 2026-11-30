@@ -31,6 +31,13 @@ try:
         SEXUAL_REFUSAL_MESSAGE,
         is_sexual_query,
     )
+    from discord_bot.presence_audio import (
+        generate_synthetic_masculine_announcement_wav,
+    )
+    from discord_bot.query_parser import (
+        es_consulta_muy_corta,
+        extraer_consulta,
+    )
 except ModuleNotFoundError:
     def _load_module(name: str, file_path: Path):
         spec = importlib.util.spec_from_file_location(name, file_path)
@@ -43,6 +50,8 @@ except ModuleNotFoundError:
     _lock_mod = _load_module("discord_bot_instance_lock", SRC_DIR / "discord_bot" / "instance_lock.py")
     _quota_mod = _load_module("discord_bot_quota", SRC_DIR / "discord_bot" / "quota.py")
     _filter_mod = _load_module("discord_bot_content_filter", SRC_DIR / "discord_bot" / "content_filter.py")
+    _presence_mod = _load_module("discord_bot_presence_audio", SRC_DIR / "discord_bot" / "presence_audio.py")
+    _query_mod = _load_module("discord_bot_query_parser", SRC_DIR / "discord_bot" / "query_parser.py")
     InstanceLock = _lock_mod.InstanceLock
     InstanceLockError = _lock_mod.InstanceLockError
     token_fingerprint = _lock_mod.token_fingerprint
@@ -51,6 +60,9 @@ except ModuleNotFoundError:
     QuotaTracker = _quota_mod.QuotaTracker
     SEXUAL_REFUSAL_MESSAGE = _filter_mod.SEXUAL_REFUSAL_MESSAGE
     is_sexual_query = _filter_mod.is_sexual_query
+    generate_synthetic_masculine_announcement_wav = _presence_mod.generate_synthetic_masculine_announcement_wav
+    es_consulta_muy_corta = _query_mod.es_consulta_muy_corta
+    extraer_consulta = _query_mod.extraer_consulta
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -239,6 +251,59 @@ class QuotaAndLockTests(unittest.TestCase):
             SEXUAL_REFUSAL_MESSAGE,
             "No te puedo contestar esto, está fuera de mis planteos. Yo sirvo solamente para aprender y para jugar por si quieren preguntarme cosas, pero nada de lo sexual.",
         )
+
+    def test_extraer_consulta_and_short_query_filter(self) -> None:
+        bot_id = 1571037805138812968
+
+        # Menciones <@id> y <@!id> con prefijos
+        self.assertEqual(
+            extraer_consulta(f"<@{bot_id}> preguntar qué es Python", bot_id),
+            "qué es Python",
+        )
+        self.assertEqual(
+            extraer_consulta(f"<@!{bot_id}> pregunta cómo funciona esto", bot_id),
+            "cómo funciona esto",
+        )
+        self.assertEqual(
+            extraer_consulta(f"<@{bot_id}> decime qué es un átomo", bot_id),
+            "un átomo",
+        )
+        self.assertEqual(
+            extraer_consulta(f"<@!{bot_id}> decime que es la fotosíntesis", bot_id),
+            "la fotosíntesis",
+        )
+        self.assertEqual(
+            extraer_consulta(f"<@{bot_id}> ¿Qué hora es?", bot_id),
+            "¿Qué hora es?",
+        )
+
+        # Mensajes vacíos o sin mención al bot
+        self.assertIsNone(extraer_consulta(f"<@{bot_id}>", bot_id))
+        self.assertIsNone(extraer_consulta(f"<@!{bot_id}>   ", bot_id))
+        self.assertIsNone(extraer_consulta("", bot_id))
+        self.assertIsNone(extraer_consulta("preguntar qué es Python", bot_id))
+
+        # Control de frases demasiado cortas (< 2 palabras) antes de Gemini
+        self.assertTrue(es_consulta_muy_corta(""))
+        self.assertTrue(es_consulta_muy_corta("ok"))
+        self.assertTrue(es_consulta_muy_corta("jajaja"))
+        self.assertFalse(es_consulta_muy_corta("qué hora"))
+        self.assertFalse(es_consulta_muy_corta("qué es Python"))
+
+    def test_generate_synthetic_masculine_announcement_wav(self) -> None:
+        import io
+        import wave
+
+        wav_bytes = generate_synthetic_masculine_announcement_wav()
+        self.assertGreater(len(wav_bytes), 44)
+        self.assertEqual(wav_bytes[:4], b"RIFF")
+        self.assertEqual(wav_bytes[8:12], b"WAVE")
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 24_000)
+            self.assertGreater(wf.getnframes(), 0)
 
 
 if __name__ == "__main__":
