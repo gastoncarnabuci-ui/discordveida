@@ -26,6 +26,7 @@ from .query_parser import (
 )
 from .reactions import MessageReactionService
 from .decision_router import DecisionRouter
+from .free_tier_commands import register_free_tier_commands
 from .gemini_tools import should_enable_google_search
 from .image_attachments import collect_message_images
 from .voice import VoiceOutput
@@ -950,17 +951,25 @@ def build_bot(
     )
     async def ayuda(interaction: discord.Interaction) -> None:
         commands_text = (
-            "**Comandos**\n"
+            "**Comandos principales**\n"
             "`/preguntar`: pregunta a Gemini en texto; si estoy en voz, también hablaré.\n"
-            "`/llamar`: entra al canal de voz donde estás (Owners).\n"
-            "`/salir`: desconecta al bot de voz (Owners).\n"
-            "`/escuchar`: activa respuestas a lo que se dice por micrófono (Owners).\n"
-            "`/callar`: detiene el procesamiento de audio (Owners).\n"
-            "`/probarvoz`: envía una frase corta para revisar si se escucha el bot (Owners).\n"
+            "`/llamar`, `/salir`: conectar y desconectar de voz (Owners).\n"
+            "`/escuchar`, `/callar`: activar o pausar escucha de micrófono (Owners).\n"
+            "`/probarvoz`: envía una frase corta para revisar salida de audio (Owners).\n\n"
+            "**Comandos Gemini API (Capa Gratuita)**\n"
+            "`/live`: habla en tiempo real con Gemini Flash Live (`gemini-3.8-live`).\n"
+            "`/traducirvoz`: traduce texto o audio a otro idioma con voz (`gemini-3.5-live-translate-preview`).\n"
+            "`/buscar`: búsqueda web actualizada (`google_search`).\n"
+            "`/analizarurl`: lee y resume una página web (`url_context`).\n"
+            "`/mapa`: busca lugares y enlaces de Google Maps (`google_maps`).\n"
+            "`/pensar`: razonamiento profundo con `gemini-4-hydrogen`.\n"
+            "`/transcribir`: transcribe un audio o nota de voz (`gemini-3.5-transcribe`).\n"
+            "`/analizarimagen`: analiza una imagen adjunta con visión multimodal.\n"
+            "`/dueto`: mini-diálogo hablado a 2 voces (`gemini-3.8-flash-tts`).\n"
+            "`/recordar`: guarda una FAQ semántica (`gemini-embedding-2`, Owners).\n"
             "`/ayuda`: muestra esta lista.\n\n"
             "Solo respondo cuando me mencionan o responden a mis mensajes (sin auto-respuesta en `#general`), "
-            "reacciono con emojis usando otra API de Google y siempre digo tu usuario al contestarte. "
-            "El audio solo se procesa mientras `/escuchar` está activo y no se guarda localmente."
+            "reacciono con emojis usando otra API de Google y siempre digo tu usuario al contestarte."
         )
         await interaction.response.send_message(
             commands_text,
@@ -1255,6 +1264,18 @@ def build_bot(
                 addressed_answer,
                 fallback_channel=message.channel,
             )
+
+    register_free_tier_commands(
+        bot,
+        answer_service=answer_service,
+        voice_output=voice_output,
+        decision_router=decision_router,
+        has_owner_role=_has_owner_role,
+        resolve_user_name=resolve_user_name,
+        format_user_reply=format_user_reply,
+        format_reply=format_reply,
+        speak_if_connected=speak_if_connected,
+    )
 
     return bot
 

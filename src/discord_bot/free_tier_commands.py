@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import io
+import logging
+from collections.abc import Awaitable, Callable
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from .ai import AnswerService
+from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
+from .decision_router import DecisionRouter
+from .free_tier_apis import FreeTierGeminiApis, read_attachment_audio_bytes
+from .image_attachments import read_attachment_image_bytes
+from .voice import VoiceOutput
+
+logger = logging.getLogger(__name__)
+
+
+def register_free_tier_commands(
+    bot: commands.Bot,
+    *,
+    answer_service: AnswerService,
+    voice_output: VoiceOutput,
+    decision_router: DecisionRouter,
+    has_owner_role: Callable[[discord.Member], bool],
+    resolve_user_name: Callable[[object | None], str],
+    format_user_reply: Callable[[str, str], str],
+    format_reply: Callable[[str], str],
+    speak_if_connected: Callable[..., Awaitable[bool]],
+) -> FreeTierGeminiApis:
+    """Registra comandos slash adicionales compatibles con la versión gratuita de Gemini API."""
+    apis = FreeTierGeminiApis(answer_service)
+
+    async def _is_blocked_content(text: str) -> bool:
+        if not text:
+            return False
+        if is_sexual_query(text):
+            return True
+        decision = await decision_router.evaluate(text)
+        return decision.is_sexual
+
+    @bot.tree.command(
+        name="live",
+        description="Conversa con Gemini Flash Live (audio nativo + texto en capa gratuita).",
+    )
+    @app_commands.describe(prompt="Mensaje para la sesión Gemini Flash Live")
+    async def live_cmd(interaction: discord.Interaction, prompt: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(prompt):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        transcript, wav_bytes, ok = await apis.live_voice_chat(prompt)
+        addressed = format_user_reply(user_name, transcript)
+        files = [discord.File(io.BytesIO(wav_bytes), filename="veida_live.wav")] if wav_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if ok and wav_bytes and interaction.guild_id is not None:
+            await voice_output.enqueue(
+                interaction.guild_id,
+                addressed,
+                fallback_channel=interaction.channel,
+                audio_bytes=wav_bytes,
+            )
+
+    @bot.tree.command(
+        name="traducirvoz",
+        description="Traduce texto o un audio adjunto con voz usando Live Translate / Flash Live.",
+    )
+    @app_commands.describe(
+        idioma="Idioma destino (ej: en, es, pt, fr, ja, it, de)",
+        texto="Texto opcional para traducir y locutar",
+        archivo="Audio opcional (.wav, .mp3, .ogg, .webm) para traducir",
+    )
+    async def traducirvoz_cmd(
+        interaction: discord.Interaction,
+        idioma: str,
+        texto: str | None = None,
+        archivo: discord.Attachment | None = None,
+    ) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if texto and await _is_blocked_content(texto):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        audio_bytes: bytes | None = None
+        audio_mime: str | None = None
+        if archivo is not None:
+            loaded = await read_attachment_audio_bytes(archivo)
+            if loaded is None:
+                await interaction.followup.send(
+                    format_reply(
+                        format_user_reply(
+                            user_name,
+                            "El archivo no es un audio válido (.wav, .mp3, .ogg, .webm, .m4a) o supera 8 MB.",
+                        )
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            audio_bytes, audio_mime = loaded
+
+        translated, wav_bytes, ok = await apis.translate_live_or_text(
+            target_lang=idioma,
+            text=texto,
+            audio_bytes=audio_bytes,
+            audio_mime=audio_mime,
+        )
+        addressed = format_user_reply(user_name, translated)
+        files = [discord.File(io.BytesIO(wav_bytes), filename="veida_traduccion.wav")] if wav_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if ok and wav_bytes and interaction.guild_id is not None:
+            await voice_output.enqueue(
+                interaction.guild_id,
+                addressed,
+                fallback_channel=interaction.channel,
+                audio_bytes=wav_bytes,
+            )
+
+    @bot.tree.command(
+        name="buscar",
+        description="Busca información actualizada en la web con Google Search Grounding.",
+    )
+    @app_commands.describe(consulta="Tema o pregunta actual para buscar en Google")
+    async def buscar_cmd(interaction: discord.Interaction, consulta: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(consulta):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.search_web(consulta)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="analizarurl",
+        description="Lee y resume una página web pública usando URL Context de Gemini.",
+    )
+    @app_commands.describe(
+        url="URL pública (http:// o https://)",
+        pregunta="Pregunta opcional sobre el contenido de esa página",
+    )
+    async def analizarurl_cmd(
+        interaction: discord.Interaction,
+        url: str,
+        pregunta: str | None = None,
+    ) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if pregunta and await _is_blocked_content(pregunta):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.analyze_url(url, question=pregunta)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="mapa",
+        description="Encuentra lugares reales y enlaces de Google Maps con Gemini.",
+    )
+    @app_commands.describe(busqueda="Lugar, ciudad o tipo de sitio (ej: pizzerías en Palermo)")
+    async def mapa_cmd(interaction: discord.Interaction, busqueda: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(busqueda):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.search_maps(busqueda)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="pensar",
+        description="Usa Gemini 4 Hydrogen con razonamiento profundo (lógica, código, matemática).",
+    )
+    @app_commands.describe(consulta="Problema complejo para analizar paso a paso")
+    async def pensar_cmd(interaction: discord.Interaction, consulta: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(consulta):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.deep_think(consulta, user_name=user_name)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await speak_if_connected(interaction.guild_id, addressed)
+
+    @bot.tree.command(
+        name="transcribir",
+        description="Transcribe un archivo o nota de voz adjunta con gemini-3.5-transcribe.",
+    )
+    @app_commands.describe(archivo="Archivo de audio (.wav, .mp3, .ogg, .webm, .m4a, .flac)")
+    async def transcribir_cmd(
+        interaction: discord.Interaction,
+        archivo: discord.Attachment,
+    ) -> None:
+        user_name = resolve_user_name(interaction.user)
+        await interaction.response.defer(thinking=True)
+        loaded = await read_attachment_audio_bytes(archivo)
+        if loaded is None:
+            await interaction.followup.send(
+                format_reply(
+                    format_user_reply(
+                        user_name,
+                        "Necesito un audio válido (.wav, .mp3, .ogg, .webm, .m4a, .flac) de hasta 8 MB.",
+                    )
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        audio_bytes, mime_type = loaded
+        transcript = await apis.transcribe_audio_attachment(audio_bytes, mime_type)
+        addressed = format_user_reply(user_name, transcript)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="analizarimagen",
+        description="Analiza una imagen adjunta con visión multimodal gratuita (gemini-3.1-flash-lite).",
+    )
+    @app_commands.describe(
+        imagen="Imagen adjunta (.png, .jpg, .webp)",
+        pregunta="Qué quieres que V.E.I.D.A. analice en la imagen",
+    )
+    async def analizarimagen_cmd(
+        interaction: discord.Interaction,
+        imagen: discord.Attachment,
+        pregunta: str | None = None,
+    ) -> None:
+        user_name = resolve_user_name(interaction.user)
+        prompt = (pregunta or "").strip() or "Analiza esta imagen adjunta con tu estilo V.E.I.D.A."
+        if await _is_blocked_content(prompt):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        loaded = await read_attachment_image_bytes(imagen)
+        if loaded is None:
+            await interaction.followup.send(
+                format_reply(
+                    format_user_reply(
+                        user_name,
+                        "Adjunta una imagen PNG, JPEG o WebP de hasta 8 MB.",
+                    )
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        channel_id = interaction.channel_id or interaction.user.id
+        answer = await answer_service.answer(
+            user_id=interaction.user.id,
+            channel_id=channel_id,
+            question=prompt,
+            user_name=user_name,
+            image_parts=[loaded],
+        )
+        addressed = format_user_reply(user_name, answer)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="dueto",
+        description="Genera un mini-diálogo hablado a 2 voces (gemini-3.8-flash-tts).",
+    )
+    @app_commands.describe(tema="Tema breve para la escena entre Veida y su copiloto")
+    async def dueto_cmd(interaction: discord.Interaction, tema: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(tema):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        script, wav_bytes, ok = await apis.generate_dueto(tema)
+        addressed = format_user_reply(user_name, script)
+        files = [discord.File(io.BytesIO(wav_bytes), filename="veida_dueto.wav")] if wav_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if ok and wav_bytes and interaction.guild_id is not None:
+            await voice_output.enqueue(
+                interaction.guild_id,
+                addressed,
+                fallback_channel=interaction.channel,
+                audio_bytes=wav_bytes,
+            )
+
+    @bot.tree.command(
+        name="recordar",
+        description="Guarda una FAQ en la memoria semántica (gemini-embedding-2, Owners).",
+    )
+    @app_commands.describe(
+        pregunta="Pregunta frecuente de ejemplo",
+        respuesta="Respuesta que V.E.I.D.A. devolverá sin gastar cuota generativa",
+    )
+    async def recordar_cmd(
+        interaction: discord.Interaction,
+        pregunta: str,
+        respuesta: str,
+    ) -> None:
+        member = interaction.user
+        if interaction.guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo el rol Owners puede guardar entradas en la memoria semántica.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        _, feedback = await apis.save_faq(pregunta, respuesta, guild_id=interaction.guild.id)
+        await interaction.followup.send(feedback, ephemeral=True)
+
+    return apis

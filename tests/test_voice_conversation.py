@@ -279,6 +279,16 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
                 "callar",
                 "probarvoz",
                 "ayuda",
+                "live",
+                "traducirvoz",
+                "buscar",
+                "analizarurl",
+                "mapa",
+                "pensar",
+                "transcribir",
+                "analizarimagen",
+                "dueto",
+                "recordar",
             },
         )
         self.assertLessEqual(len(APP_DESCRIPTION), 400)
@@ -289,8 +299,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         for command in templates:
             bot.tree.add_command(copy.copy(command), guild=guild)
         synced = bot.tree.get_commands(guild=guild)
-        self.assertEqual(len(synced), 7)
-        self.assertEqual(len({command.name for command in synced}), 7)
+        self.assertEqual(len(synced), 17)
+        self.assertEqual(len({command.name for command in synced}), 17)
 
     async def test_probarvoz_without_voice_responds_ephemeral_without_assertion_error(self) -> None:
         with (

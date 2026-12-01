@@ -62,7 +62,23 @@ try:
         build_image_parts,
         collect_message_images,
     )
+    from discord_bot.ai import AnswerService
+    from discord_bot.free_tier_apis import (
+        LIVE_MODEL,
+        LIVE_TRANSLATE_MODEL,
+        MULTI_SPEAKER_TTS_MODEL,
+        THINKING_MODEL,
+        FreeTierGeminiApis,
+        extract_grounding_links,
+        is_safe_public_url,
+        normalize_language_code,
+        parse_dueto_lines,
+        resolve_audio_mime_type,
+        wav_bytes_to_pcm16_16k,
+    )
 except ModuleNotFoundError:
+    import types as _py_types
+
     def _load_module(name: str, file_path: Path):
         spec = importlib.util.spec_from_file_location(name, file_path)
         assert spec is not None and spec.loader is not None
@@ -71,17 +87,57 @@ except ModuleNotFoundError:
         spec.loader.exec_module(module)
         return module
 
-    _lock_mod = _load_module("discord_bot_instance_lock", SRC_DIR / "discord_bot" / "instance_lock.py")
-    _quota_mod = _load_module("discord_bot_quota", SRC_DIR / "discord_bot" / "quota.py")
-    _filter_mod = _load_module("discord_bot_content_filter", SRC_DIR / "discord_bot" / "content_filter.py")
-    _presence_mod = _load_module("discord_bot_presence_audio", SRC_DIR / "discord_bot" / "presence_audio.py")
-    _query_mod = _load_module("discord_bot_query_parser", SRC_DIR / "discord_bot" / "query_parser.py")
+    if "google.genai" not in sys.modules:
+        _google_pkg = sys.modules.setdefault("google", _py_types.ModuleType("google"))
+        _genai_mod = _py_types.ModuleType("google.genai")
+        _genai_errors = _py_types.ModuleType("google.genai.errors")
+        _genai_types = _py_types.ModuleType("google.genai.types")
+
+        class _FakeAPIError(Exception):
+            def __init__(self, code=500, status=None, message="api error") -> None:
+                super().__init__(message)
+                self.code = code
+                self.status = status
+
+        class _FakeNamespaceObj:
+            def __init__(self, **kwargs) -> None:
+                self.__dict__.update(kwargs)
+
+        _genai_errors.APIError = _FakeAPIError  # type: ignore[attr-defined]
+        _genai_types.GenerateContentConfig = lambda **kw: dict(kw)  # type: ignore[attr-defined]
+        _genai_types.ThinkingConfig = lambda **kw: dict(kw)  # type: ignore[attr-defined]
+        _genai_types.Content = lambda **kw: _FakeNamespaceObj(**kw)  # type: ignore[attr-defined]
+        _genai_types.Part = _py_types.SimpleNamespace(  # type: ignore[attr-defined]
+            from_text=staticmethod(lambda text="": {"text": text}),
+            from_bytes=staticmethod(lambda data=b"", mime_type="": {"inline_data": {"data": data, "mime_type": mime_type}}),
+        )
+        _genai_mod.Client = object  # type: ignore[attr-defined]
+        _genai_mod.errors = _genai_errors  # type: ignore[attr-defined]
+        _genai_mod.types = _genai_types  # type: ignore[attr-defined]
+        _google_pkg.genai = _genai_mod  # type: ignore[attr-defined]
+        sys.modules["google.genai"] = _genai_mod
+        sys.modules["google.genai.errors"] = _genai_errors
+        sys.modules["google.genai.types"] = _genai_types
+
+    _pkg = _py_types.ModuleType("discord_bot")
+    _pkg.__path__ = [str(SRC_DIR / "discord_bot")]
+    sys.modules.setdefault("discord_bot", _pkg)
+
+    _lock_mod = _load_module("discord_bot.instance_lock", SRC_DIR / "discord_bot" / "instance_lock.py")
+    _quota_mod = _load_module("discord_bot.quota", SRC_DIR / "discord_bot" / "quota.py")
+    _filter_mod = _load_module("discord_bot.content_filter", SRC_DIR / "discord_bot" / "content_filter.py")
+    _canned_mod = _load_module("discord_bot.canned_responses", SRC_DIR / "discord_bot" / "canned_responses.py")
+    _presence_mod = _load_module("discord_bot.presence_audio", SRC_DIR / "discord_bot" / "presence_audio.py")
+    _query_mod = _load_module("discord_bot.query_parser", SRC_DIR / "discord_bot" / "query_parser.py")
     _reactions_mod = _load_module("discord_bot.reactions", SRC_DIR / "discord_bot" / "reactions.py")
     _semantic_mod = _load_module("discord_bot.semantic_cache", SRC_DIR / "discord_bot" / "semantic_cache.py")
     _decision_mod = _load_module("discord_bot.decision_router", SRC_DIR / "discord_bot" / "decision_router.py")
     _wake_mod = _load_module("discord_bot.voice_wake_detector", SRC_DIR / "discord_bot" / "voice_wake_detector.py")
     _tools_mod = _load_module("discord_bot.gemini_tools", SRC_DIR / "discord_bot" / "gemini_tools.py")
     _images_mod = _load_module("discord_bot.image_attachments", SRC_DIR / "discord_bot" / "image_attachments.py")
+    _ai_mod = _load_module("discord_bot.ai", SRC_DIR / "discord_bot" / "ai.py")
+    _free_mod = _load_module("discord_bot.free_tier_apis", SRC_DIR / "discord_bot" / "free_tier_apis.py")
+
     InstanceLock = _lock_mod.InstanceLock
     InstanceLockError = _lock_mod.InstanceLockError
     token_fingerprint = _lock_mod.token_fingerprint
@@ -107,6 +163,18 @@ except ModuleNotFoundError:
     MAX_ATTACHMENT_BYTES = _images_mod.MAX_ATTACHMENT_BYTES
     build_image_parts = _images_mod.build_image_parts
     collect_message_images = _images_mod.collect_message_images
+    AnswerService = _ai_mod.AnswerService
+    LIVE_MODEL = _free_mod.LIVE_MODEL
+    LIVE_TRANSLATE_MODEL = _free_mod.LIVE_TRANSLATE_MODEL
+    MULTI_SPEAKER_TTS_MODEL = _free_mod.MULTI_SPEAKER_TTS_MODEL
+    THINKING_MODEL = _free_mod.THINKING_MODEL
+    FreeTierGeminiApis = _free_mod.FreeTierGeminiApis
+    extract_grounding_links = _free_mod.extract_grounding_links
+    is_safe_public_url = _free_mod.is_safe_public_url
+    normalize_language_code = _free_mod.normalize_language_code
+    parse_dueto_lines = _free_mod.parse_dueto_lines
+    resolve_audio_mime_type = _free_mod.resolve_audio_mime_type
+    wav_bytes_to_pcm16_16k = _free_mod.wav_bytes_to_pcm16_16k
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -652,6 +720,199 @@ class QuotaAndLockTests(unittest.TestCase):
 
         parts = build_image_parts(collected)
         self.assertEqual(len(parts), 2)
+
+    def test_free_tier_apis_live_grounding_thinking_transcribe_and_dueto(self) -> None:
+        import asyncio
+        import io
+        import struct
+        import wave
+        from types import SimpleNamespace
+
+        # 1. Validación de URLs públicas (bloquea localhost / IPs privadas)
+        self.assertTrue(is_safe_public_url("https://docs.python.org/3/")[0])
+        self.assertFalse(is_safe_public_url("http://127.0.0.1:8080/admin")[0])
+        self.assertFalse(is_safe_public_url("http://localhost/secret")[0])
+        self.assertFalse(is_safe_public_url("ftp://example.com/file")[0])
+
+        self.assertEqual(normalize_language_code("Inglés"), "en")
+        self.assertEqual(normalize_language_code("pt-br"), "pt-br")
+        self.assertEqual(resolve_audio_mime_type(SimpleNamespace(content_type="audio/ogg", filename="nota.ogg")), "audio/ogg")
+
+        # 2. Conversión WAV -> 16kHz PCM para Live API
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48_000)
+            wf.writeframes(struct.pack("<" + "h" * 96, *([1000] * 96)))
+        pcm_16k = wav_bytes_to_pcm16_16k(wav_buf.getvalue())
+        self.assertIsNotNone(pcm_16k)
+        assert pcm_16k is not None
+        self.assertGreater(len(pcm_16k), 0)
+
+        # 3. Extracción de enlaces de grounding y líneas de dueto
+        fake_resp = SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    grounding_metadata=SimpleNamespace(
+                        grounding_chunks=[
+                            SimpleNamespace(web=SimpleNamespace(title="Python", uri="https://python.org")),
+                            SimpleNamespace(maps=SimpleNamespace(title="Café Central", uri="https://maps.google.com/?q=1")),
+                        ]
+                    )
+                )
+            ]
+        )
+        self.assertEqual(extract_grounding_links(fake_resp, kind="web"), [("Python", "https://python.org")])
+        self.assertEqual(extract_grounding_links(fake_resp, kind="maps"), [("Café Central", "https://maps.google.com/?q=1")])
+        parsed_dueto = parse_dueto_lines("Veida: Qué pregunta elemental.\nCopiloto: |yeah| Totalmente.")
+        self.assertEqual(len(parsed_dueto), 2)
+
+        # 4. Flujos async completos con FreeTierGeminiApis y QuotaTracker gratuito
+        recorded_models: list[str] = []
+        recorded_live_models: list[str] = []
+
+        class FakeLiveSession:
+            def __init__(self, model_name: str) -> None:
+                self.model_name = model_name
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send_client_content(self, **kwargs):
+                return None
+
+            async def send_realtime_input(self, **kwargs):
+                return None
+
+            async def receive(self):
+                text_out = "Translated audio" if self.model_name == LIVE_TRANSLATE_MODEL else "Respuesta desde Live."
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        output_transcription=SimpleNamespace(text=text_out),
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x01\x00\x02\x00", mime_type="audio/pcm"), text=None)]
+                        ),
+                        turn_complete=True,
+                    )
+                )
+
+        class FakeModels:
+            async def generate_content(self, **kwargs):
+                model_name = str(kwargs["model"])
+                recorded_models.append(model_name)
+                if model_name == MULTI_SPEAKER_TTS_MODEL:
+                    # Devuelve WAV RIFF válido
+                    return SimpleNamespace(
+                        candidates=[
+                            SimpleNamespace(
+                                content=SimpleNamespace(
+                                    parts=[
+                                        SimpleNamespace(
+                                            inline_data=SimpleNamespace(
+                                                data=generate_synthetic_masculine_announcement_wav(),
+                                                mime_type="audio/wav",
+                                            )
+                                        )
+                                    ]
+                                )
+                            )
+                        ]
+                    )
+                if "Veida:" in str(kwargs.get("contents", "")) or "Veida:" in str(kwargs):
+                    return SimpleNamespace(text="Veida: Humanos predecibles.\nCopiloto: <breath> Y con poco café.")
+                return SimpleNamespace(
+                    text="Resultado verificado.",
+                    candidates=[
+                        SimpleNamespace(
+                            grounding_metadata=SimpleNamespace(
+                                grounding_chunks=[
+                                    SimpleNamespace(web=SimpleNamespace(title="Fuente", uri="https://example.org")),
+                                    SimpleNamespace(maps=SimpleNamespace(title="Lugar", uri="https://maps.google.com/?q=2")),
+                                ]
+                            )
+                        )
+                    ],
+                )
+
+        class FakeLiveConnector:
+            def connect(self, *, model: str, config: dict):
+                recorded_live_models.append(model)
+                return FakeLiveSession(model)
+
+        fake_client = SimpleNamespace(
+            aio=SimpleNamespace(
+                models=FakeModels(),
+                live=FakeLiveConnector(),
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = QuotaTracker(
+                quota_file=Path(tmp_dir) / "quota.json",
+                text_limit=15,
+                tts_limit=5,
+                text_rpm_limit=20,
+                tts_rpm_limit=20,
+                text_interval_seconds=0.0,
+                tts_interval_seconds=0.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+            )
+
+            async def no_sleep(_s: float) -> None:
+                return None
+
+            service = AnswerService(quota_tracker=tracker, sleep_fn=no_sleep)
+            service._client = fake_client  # type: ignore[assignment]
+            apis = FreeTierGeminiApis(service)
+
+            # /live
+            live_txt, live_wav, live_ok = asyncio.run(apis.live_voice_chat("Hola Live"))
+            self.assertTrue(live_ok)
+            self.assertIn("Live", live_txt)
+            self.assertEqual(live_wav[:4], b"RIFF")
+
+            # /traducirvoz con audio WAV -> gemini-3.5-live-translate-preview
+            tr_txt, tr_wav, tr_ok = asyncio.run(
+                apis.translate_live_or_text(
+                    target_lang="en",
+                    audio_bytes=wav_buf.getvalue(),
+                    audio_mime="audio/wav",
+                )
+            )
+            self.assertTrue(tr_ok)
+            self.assertEqual(tr_txt, "Translated audio")
+            self.assertEqual(tr_wav[:4], b"RIFF")
+            self.assertIn(LIVE_MODEL, recorded_live_models)
+            self.assertIn(LIVE_TRANSLATE_MODEL, recorded_live_models)
+
+            # /buscar, /analizarurl, /mapa, /pensar, /transcribir
+            web_res = asyncio.run(apis.search_web("clima hoy"))
+            self.assertIn("https://example.org", web_res)
+            url_res = asyncio.run(apis.analyze_url("https://example.org"))
+            self.assertIn("Resultado verificado", url_res)
+            maps_res = asyncio.run(apis.search_maps("café en Buenos Aires"))
+            self.assertIn("https://maps.google.com/?q=2", maps_res)
+            think_res = asyncio.run(apis.deep_think("demuestra por qué 2+2=4"))
+            self.assertIn("Resultado verificado", think_res)
+            self.assertIn(THINKING_MODEL, recorded_models)
+            tr_audio = asyncio.run(apis.transcribe_audio_attachment(b"oggbytes", "audio/ogg"))
+            self.assertIn("Resultado verificado", tr_audio)
+            self.assertIn(TRANSCRIBE_MODEL, recorded_models)
+
+            # /dueto -> texto + gemini-3.8-flash-tts
+            dueto_txt, dueto_wav, dueto_ok = asyncio.run(apis.generate_dueto("el lunes a la mañana"))
+            self.assertTrue(dueto_ok)
+            self.assertIn("**Veida:**", dueto_txt)
+            self.assertEqual(dueto_wav[:4], b"RIFF")
+            self.assertIn(MULTI_SPEAKER_TTS_MODEL, recorded_models)
+
+            snap = tracker.snapshot()
+            self.assertEqual(snap["text"], 8)
+            self.assertEqual(snap["tts"], 1)
 
 
 if __name__ == "__main__":
