@@ -583,10 +583,31 @@ def build_bot(
                 guild_id,
             )
 
+    async def _send_alpha_announcement(guild: discord.Guild) -> None:
+        channel = _announcement_channel(guild)
+        if channel is None or not callable(getattr(channel, "send", None)):
+            return
+        announcement_text = (
+            "🤖 **¡Atención humanos! V.E.I.D.A. ha inicializado su versión Alfa 1.0.** 🚀\n\n"
+            "Mis circuitos de procesamiento neuronal y enrutamiento con Gemini están operativos. "
+            "Pueden usar `/preguntar`, invocarme mencionándome, charlar conmigo en llamadas con `/llamar` y `/escuchar`, "
+            "o probar las nuevas herramientas gratuitas como `/dibujar`, `/musica`, `/animar`, `/mundo`, `/resolver` e `/investigar`. "
+            "Cualquier fallo en mis respuestas será debidamente catalogado como falta de comprensión de su parte. Disfruten."
+        )
+        try:
+            await channel.send(
+                announcement_text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            logger.info("Announced Alpha 1.0 release in guild %s (%s).", guild.name, guild.id)
+        except Exception as error:
+            logger.warning("Could not send Alpha 1.0 announcement in guild %s: %s", guild.id, error)
+
     @bot.event
     async def on_ready() -> None:
         for guild in bot.guilds:
             await sync_guild_commands(guild)
+            asyncio.create_task(_send_alpha_announcement(guild))
         preload_fn = getattr(answer_service, "preload_semantic_faqs", None)
         if callable(preload_fn):
             task = asyncio.create_task(preload_fn())
@@ -598,6 +619,7 @@ def build_bot(
     @bot.event
     async def on_guild_join(guild: discord.Guild) -> None:
         await sync_guild_commands(guild)
+        asyncio.create_task(_send_alpha_announcement(guild))
 
     @bot.tree.command(
         name="preguntar",
