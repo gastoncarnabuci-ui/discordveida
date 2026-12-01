@@ -142,3 +142,4 @@ class KeyPool:
     def active_key(self, scope: str = "text", *, include_backups: bool = True) -> str | None:
         candidates = self.candidate_keys(scope, include_backups=include_backups)
         return candidates[0] if candidates else None
+
