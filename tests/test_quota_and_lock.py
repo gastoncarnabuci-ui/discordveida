@@ -1298,6 +1298,130 @@ class QuotaAndLockTests(unittest.TestCase):
             self.assertIn([{"code_execution": {}}], used_tools)
             self.assertIn([{"google_search": {}}, {"url_context": {}}], used_tools)
 
+    def test_answer_audio_result_and_synthesize_speech_fallbacks(self) -> None:
+        import asyncio
+        import io
+        import wave
+        from types import SimpleNamespace
+
+        ensure_tts_wav = _ai_mod.ensure_tts_wav
+        TTS_MODEL = _ai_mod.TTS_MODEL
+        FALLBACK_TTS_MODEL = _ai_mod.FALLBACK_TTS_MODEL
+        TTS_VOICE = _ai_mod.TTS_VOICE
+
+        # 1. ensure_tts_wav soporta audio/l16 y audio/pcm y rechaza audio/ogg
+        wav_pcm = ensure_tts_wav(b"\x01\x00\x02\x00" * 10, "audio/pcm;rate=24000")
+        self.assertEqual(wav_pcm[:4], b"RIFF")
+        self.assertEqual(wav_pcm[8:12], b"WAVE")
+        with wave.open(io.BytesIO(wav_pcm), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 24000)
+        with self.assertRaises(RuntimeError):
+            ensure_tts_wav(b"ogg", "audio/ogg")
+
+        class _ClientErr(_ai_mod.errors.APIError):
+            def __init__(self, code: int, status: str, message: str) -> None:
+                Exception.__init__(self, message)
+                self.code = code
+                self.status = status
+                self.message = message
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = QuotaTracker(
+                quota_file=Path(tmp_dir) / "quota.json",
+                text_limit=10,
+                tts_limit=10,
+                text_rpm_limit=20,
+                tts_rpm_limit=20,
+                text_interval_seconds=0.0,
+                tts_interval_seconds=0.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+            )
+
+            async def no_sleep(_s: float) -> None:
+                return None
+
+            tts_calls: list[dict[str, object]] = []
+            holding_calls: list[str] = []
+
+            async def holding_cb(phrase: str) -> None:
+                holding_calls.append(phrase)
+
+            # 2. answer_audio_result no lanza NameError en canned_voice ni desperdicia holding_callback
+            audio_answers = iter(
+                [
+                    SimpleNamespace(text='{"transcript":"Veida, hola","answer":"Respuesta larga"}'),
+                    SimpleNamespace(text='{"transcript":"Veida, ¿qué es la gravedad?","answer":"Una fuerza fundamental."}'),
+                ]
+            )
+
+            class _FakeModels:
+                async def generate_content(self, **kwargs):
+                    model = str(kwargs["model"])
+                    if model in {TTS_MODEL, FALLBACK_TTS_MODEL}:
+                        tts_calls.append(kwargs)
+                        parts = kwargs["contents"][0]["parts"]  # type: ignore[index]
+                        if model == TTS_MODEL and "speech_metadata" in parts[0]:
+                            raise ValueError("speech_metadata unsupported in Part")
+                        if model == TTS_MODEL:
+                            raise _ClientErr(404, "NOT_FOUND", "lite tts unavailable")
+                        return SimpleNamespace(
+                            candidates=[
+                                SimpleNamespace(
+                                    content=SimpleNamespace(
+                                        parts=[
+                                            SimpleNamespace(
+                                                inline_data=SimpleNamespace(
+                                                    data=b"\x01\x00\x02\x00" * 40,
+                                                    mime_type="audio/pcm;rate=24000",
+                                                )
+                                            )
+                                        ]
+                                    )
+                                )
+                            ]
+                        )
+                    return next(audio_answers)
+
+            service = AnswerService(quota_tracker=tracker, sleep_fn=no_sleep)
+            service._client = SimpleNamespace(  # type: ignore[assignment]
+                aio=SimpleNamespace(models=_FakeModels(), aclose=no_sleep)
+            )
+
+            canned_text, canned_ok = asyncio.run(
+                service.answer_audio_result(1, 2, b"RIFFfake", holding_callback=holding_cb)
+            )
+            self.assertTrue(canned_ok)
+            self.assertIn("presupuesto gratuito", canned_text.lower())
+
+            service._last_request.clear()
+            gen_text, gen_ok = asyncio.run(
+                service.answer_audio_result(1, 2, b"RIFFfake", holding_callback=holding_cb)
+            )
+            self.assertTrue(gen_ok)
+            self.assertEqual(gen_text, "Una fuerza fundamental.")
+            self.assertEqual(holding_calls, [])
+
+            # 3. synthesize_speech usa prebuilt_voice_config y cae a fallback_tts_model limpio si falla el primario
+            wav_out = asyncio.run(service.synthesize_speech(gen_text))
+            self.assertEqual(wav_out[:4], b"RIFF")
+            self.assertEqual(wav_out[8:12], b"WAVE")
+            self.assertGreaterEqual(len(tts_calls), 3)
+            for call in tts_calls:
+                voice_cfg = call["config"]["speech_config"]["voice_config"]  # type: ignore[index]
+                self.assertEqual(voice_cfg["prebuilt_voice_config"]["voice_name"], TTS_VOICE)
+                self.assertNotIn("voice", voice_cfg)
+            self.assertEqual(tts_calls[-1]["model"], FALLBACK_TTS_MODEL)
+            self.assertEqual(tracker.snapshot()["tts"], 1)
+
+            # 4. Errores 503 siguen propagándose y reembolsan cuota TTS
+            async def always_503(**kwargs):
+                raise _ClientErr(503, "UNAVAILABLE", "overloaded")
+
+            service._client.aio.models.generate_content = always_503  # type: ignore[attr-defined]
+            with self.assertRaises(_ai_mod.errors.APIError):
+                asyncio.run(service.synthesize_speech("Otro texto único"))
+            self.assertEqual(tracker.snapshot()["tts"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

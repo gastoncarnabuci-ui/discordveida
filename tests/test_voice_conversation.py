@@ -131,7 +131,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             speech_call = fake.aio.models.calls[1]
             self.assertEqual(speech_call["model"], TTS_MODEL)
             self.assertEqual(
-                speech_call["config"]["speech_config"]["voice_config"]["voice"],  # type: ignore[index]
+                speech_call["config"]["speech_config"]["voice_config"]["prebuilt_voice_config"]["voice_name"],  # type: ignore[index]
                 TTS_VOICE,
             )
             await service.close()

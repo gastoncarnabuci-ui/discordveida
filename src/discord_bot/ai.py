@@ -17,7 +17,7 @@ from typing import Any, Deque
 from google import genai
 from google.genai import errors, types
 
-from .canned_responses import TtsAudioCache, match_simple_response, get_random_holding_phrase
+from .canned_responses import TtsAudioCache, match_simple_response
 from .api_keys import KeyPool
 from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
@@ -108,7 +108,7 @@ def ensure_tts_wav(audio_bytes: bytes, mime_type: str | None) -> bytes:
     if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
         return audio_bytes
 
-    if lower_mime.startswith("audio/l16"):
+    if lower_mime.startswith("audio/l16") or lower_mime.startswith("audio/pcm"):
         match = _RATE_PARAM_RE.search(normalized_mime)
         sample_rate = DEFAULT_TTS_SAMPLE_RATE
         if match:
@@ -658,21 +658,44 @@ class AnswerService:
                 logger.info("Voice utterance ignored (no speech or wake word 'Veida' not mentioned, transcript=%r).", transcript)
                 return "", True
             self._last_request[user_id] = time.monotonic()
+            canned_voice = match_simple_response(transcript)
             if is_sexual_query(transcript) or is_sexual_query(answer):
                 answer = SEXUAL_REFUSAL_MESSAGE
             elif canned_voice is not None:
                 answer = canned_voice
-            else:
-                if holding_callback is not None:
-                    try:
-                        await holding_callback(get_random_holding_phrase())
-                    except Exception as error:
-                        logger.warning("Could not play holding phrase: %s", error)
 
             history.append({"role": "user", "content": f"[Voz] {transcript}"})
             history.append({"role": "assistant", "content": answer})
             self._reply_counts[user_id] = reply_number
             return answer, True
+
+    @staticmethod
+    def _extract_tts_audio(response: Any) -> tuple[bytes, str | None]:
+        candidates = getattr(response, "candidates", None) or []
+        content = getattr(candidates[0], "content", None) if candidates else None
+        parts = getattr(content, "parts", None) or []
+        inline_data = next(
+            (
+                getattr(part, "inline_data", None)
+                for part in parts
+                if getattr(getattr(part, "inline_data", None), "data", None)
+            ),
+            None,
+        )
+        audio_data = getattr(inline_data, "data", None) if inline_data is not None else None
+        mime_type = getattr(inline_data, "mime_type", None) if inline_data is not None else None
+        if not audio_data:
+            raise RuntimeError("Gemini returned no audio data.")
+        if isinstance(audio_data, str):
+            try:
+                audio_bytes = base64.b64decode(audio_data, validate=True)
+            except (binascii.Error, ValueError) as error:
+                raise RuntimeError(
+                    "Gemini returned audio in an unsupported encoding."
+                ) from error
+        else:
+            audio_bytes = bytes(audio_data)
+        return ensure_tts_wav(audio_bytes, mime_type), mime_type
 
     async def synthesize_speech(self, text: str) -> bytes:
         """Generate a WAV narration for a Discord voice channel (using cached audio when available)."""
@@ -686,60 +709,86 @@ class AnswerService:
             return cached_wav
 
         await self._quota.wait_and_reserve_tts(sleep_fn=self._sleep_fn)
-        try:
-            response = await self._generate_content_with_retry(
-                _scope="tts",
-                model=self.tts_model,
-                contents=[
+        trimmed_text = text[:1800]
+        styled_contents = [
+            {
+                "role": "user",
+                "parts": [
                     {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": text[:1800],
-                                "speech_metadata": {
-                                    "style": (
-                                        "Calm, deep, composed masculine synthetic voice with "
-                                        "clear Spanish articulation and dry, subtle theatrical "
-                                        "expressiveness. Read verbatim; do not imitate any "
-                                        "named character or real person."
-                                    )
-                                },
-                            }
-                        ],
+                        "text": trimmed_text,
+                        "speech_metadata": {
+                            "style": (
+                                "Calm, deep, composed masculine synthetic voice with "
+                                "clear Spanish articulation and dry, subtle theatrical "
+                                "expressiveness. Read verbatim; do not imitate any "
+                                "named character or real person."
+                            )
+                        },
                     }
                 ],
-                config={
-                    "response_modalities": ["AUDIO"],
-                    "speech_config": {"voice_config": {"voice": self.tts_voice}},
-                },
-            )
-            candidates = getattr(response, "candidates", None) or []
-            content = getattr(candidates[0], "content", None) if candidates else None
-            parts = getattr(content, "parts", None) or []
-            inline_data = next(
-                (
-                    getattr(part, "inline_data", None)
-                    for part in parts
-                    if getattr(getattr(part, "inline_data", None), "data", None)
-                ),
-                None,
-            )
-            audio_data = getattr(inline_data, "data", None) if inline_data is not None else None
-            mime_type = getattr(inline_data, "mime_type", None) if inline_data is not None else None
-            if not audio_data:
-                raise RuntimeError("Gemini returned no audio data.")
-            if isinstance(audio_data, str):
+            }
+        ]
+        plain_contents = [
+            {
+                "role": "user",
+                "parts": [{"text": trimmed_text}],
+            }
+        ]
+        tts_config = {
+            "response_modalities": ["AUDIO"],
+            "speech_config": {
+                "voice_config": {
+                    "prebuilt_voice_config": {"voice_name": self.tts_voice},
+                }
+            },
+        }
+        attempts: list[tuple[str, list[dict[str, Any]]]] = [
+            (self.tts_model, styled_contents),
+            (self.tts_model, plain_contents),
+        ]
+        if self.fallback_tts_model and self.fallback_tts_model != self.tts_model:
+            attempts.append((self.fallback_tts_model, styled_contents))
+            attempts.append((self.fallback_tts_model, plain_contents))
+
+        recoverable_statuses = {"400", "404", "INVALID_ARGUMENT", "NOT_FOUND"}
+        last_error: Exception | None = None
+        try:
+            for idx, (model_name, contents_payload) in enumerate(attempts):
                 try:
-                    audio_bytes = base64.b64decode(audio_data, validate=True)
-                except (binascii.Error, ValueError) as error:
-                    raise RuntimeError(
-                        "Gemini returned audio in an unsupported encoding."
-                    ) from error
-            else:
-                audio_bytes = bytes(audio_data)
-            wav_bytes = ensure_tts_wav(audio_bytes, mime_type)
-            self._tts_cache.put(self.tts_model, self.tts_voice, text, wav_bytes)
-            return wav_bytes
+                    response = await self._generate_content_with_retry(
+                        _scope="tts",
+                        model=model_name,
+                        contents=contents_payload,
+                        config=tts_config,
+                    )
+                    wav_bytes, _ = self._extract_tts_audio(response)
+                    self._tts_cache.put(self.tts_model, self.tts_voice, text, wav_bytes)
+                    return wav_bytes
+                except errors.APIError as api_err:
+                    status = str(getattr(api_err, "code", None) or getattr(api_err, "status", None) or "").upper()
+                    last_error = api_err
+                    if status in recoverable_statuses and idx + 1 < len(attempts):
+                        logger.warning(
+                            "TTS attempt failed (model=%s, status=%s); trying compatible fallback.",
+                            model_name,
+                            status or "unknown",
+                        )
+                        continue
+                    raise
+                except (ValueError, TypeError, RuntimeError) as compat_err:
+                    last_error = compat_err
+                    if idx + 1 < len(attempts):
+                        logger.warning(
+                            "TTS attempt failed (%s: %s) on %s; trying fallback payload/model.",
+                            type(compat_err).__name__,
+                            compat_err,
+                            model_name,
+                        )
+                        continue
+                    raise
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("Gemini returned no audio data.")
         except Exception:
             self._quota.release_tts()
             raise

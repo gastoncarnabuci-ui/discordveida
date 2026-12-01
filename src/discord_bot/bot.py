@@ -532,11 +532,6 @@ def build_bot(
                     channel_id=guild_id,
                     audio_wav=audio_wav,
                     user_name=user_name,
-                    holding_callback=lambda text: speak_if_connected(
-                        guild_id,
-                        text,
-                        fallback_channel=fallback_channel,
-                    ),
                 )
             else:
                 answer = await answer_service.answer_audio(
