@@ -20,6 +20,9 @@ from google.genai import errors, types
 from .canned_responses import TtsAudioCache, match_simple_response, get_random_holding_phrase
 from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
+from .semantic_cache import SemanticCache
+from .gemini_tools import build_generate_config, should_enable_google_search
+from .image_attachments import build_image_parts
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +129,7 @@ class AnswerService:
         quota_tracker: QuotaTracker | None = None,
         *,
         tts_cache: TtsAudioCache | None = None,
+        semantic_cache: SemanticCache | None = None,
         model: str | None = None,
         fallback_model: str | None = None,
         tts_model: str | None = None,
@@ -140,6 +144,7 @@ class AnswerService:
         self._reply_counts: dict[int, int] = {}
         self._quota = quota_tracker or QuotaTracker()
         self._tts_cache = tts_cache or TtsAudioCache()
+        self._semantic_cache = semantic_cache or SemanticCache()
         self._sleep_fn = sleep_fn
         self.model = (model or os.getenv("GEMINI_MODEL", "") or MODEL).strip() or DEFAULT_MODEL
         self.fallback_model = (
@@ -158,6 +163,9 @@ class AnswerService:
 
     def has_tts_quota(self) -> bool:
         return self._quota.has_quota("tts")
+
+    async def preload_semantic_faqs(self) -> int:
+        return await self._semantic_cache.preload_faqs()
 
     def _system_instruction(self, reply_number: int) -> str:
         if reply_number % 3 == 0:
@@ -179,6 +187,10 @@ class AnswerService:
                 http_options={"api_version": "v1beta"},
             )
         return self._client
+
+    def get_transcribe_fn(self) -> Callable[..., Awaitable[Any]]:
+        """Devuelve `aio.models.generate_content` para pre-transcripción de voz."""
+        return self._get_client().aio.models.generate_content
 
     def _fallback_for_model(self, requested_model: object) -> str:
         if requested_model == self.model:
@@ -241,12 +253,17 @@ class AnswerService:
         question: str,
         *,
         user_name: str | None = None,
+        use_search: bool | None = None,
+        image_parts: list[tuple[bytes, str]] | None = None,
     ) -> str:
         question = question.strip()
         if not question:
             return "No recibí ninguna pregunta. Mi capacidad de leer mentes sigue en mantenimiento."
         if len(question) > MAX_QUESTION_LENGTH:
             return f"La pregunta es demasiado larga. Limítala a {MAX_QUESTION_LENGTH} caracteres; hasta mis circuitos agradecen la brevedad."
+
+        has_images = bool(image_parts)
+        enable_search = use_search if use_search is not None else should_enable_google_search(question)
 
         lock = self._user_locks.setdefault(user_id, asyncio.Lock())
         async with lock:
@@ -267,12 +284,26 @@ class AnswerService:
                 self._reply_counts[user_id] = reply_number
                 return SEXUAL_REFUSAL_MESSAGE
 
-            canned = match_simple_response(question)
-            if canned is not None:
-                history.append({"role": "user", "content": question})
-                history.append({"role": "assistant", "content": canned})
-                self._reply_counts[user_id] = reply_number
-                return canned
+            if not has_images:
+                canned = match_simple_response(question)
+                if canned is not None:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": canned})
+                    self._reply_counts[user_id] = reply_number
+                    return canned
+
+            if not has_images and not enable_search:
+                semantic_hit = await self._semantic_cache.lookup(question)
+                if semantic_hit is not None:
+                    logger.info(
+                        "Semantic cache hit (similarity=%.3f, matched=%r).",
+                        semantic_hit.similarity,
+                        semantic_hit.matched_question[:80],
+                    )
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": semantic_hit.answer})
+                    self._reply_counts[user_id] = reply_number
+                    return semantic_hit.answer
 
             contents = [
                 types.Content(
@@ -283,10 +314,13 @@ class AnswerService:
             ]
             clean_user = (user_name or "").strip()
             prompt_text = f"[Usuario: {clean_user}]\n{question}" if clean_user else question
+            user_parts = [types.Part.from_text(text=prompt_text)]
+            if image_parts:
+                user_parts.extend(build_image_parts(image_parts))
             contents.append(
                 types.Content(
                     role="user",
-                    parts=[types.Part.from_text(text=prompt_text)],
+                    parts=user_parts,
                 )
             )
 
@@ -305,15 +339,37 @@ class AnswerService:
                     "Espera un momento e inténtalo de nuevo."
                 )
 
+            config = build_generate_config(
+                system_instruction=self._system_instruction(reply_number),
+                max_output_tokens=MAX_OUTPUT_TOKENS,
+                enable_search=enable_search,
+            )
             try:
-                response = await self._generate_content_with_retry(
-                    model=self.model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=self._system_instruction(reply_number),
-                        max_output_tokens=MAX_OUTPUT_TOKENS,
-                    ),
-                )
+                try:
+                    response = await self._generate_content_with_retry(
+                        model=self.model,
+                        contents=contents,
+                        config=config,
+                    )
+                except errors.APIError as search_error:
+                    search_status = getattr(search_error, "code", None) or getattr(search_error, "status", None)
+                    if enable_search and str(search_status).upper() in {"400", "INVALID_ARGUMENT"}:
+                        logger.warning(
+                            "Google Search grounding rejected by API (status=%s); retrying without tools.",
+                            search_status,
+                        )
+                        fallback_config = build_generate_config(
+                            system_instruction=self._system_instruction(reply_number),
+                            max_output_tokens=MAX_OUTPUT_TOKENS,
+                            enable_search=False,
+                        )
+                        response = await self._generate_content_with_retry(
+                            model=self.model,
+                            contents=contents,
+                            config=fallback_config,
+                        )
+                    else:
+                        raise
             except errors.APIError as error:
                 self._quota.release_text()
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
@@ -349,6 +405,16 @@ class AnswerService:
             history.append({"role": "user", "content": question})
             history.append({"role": "assistant", "content": answer})
             self._reply_counts[user_id] = reply_number
+            if not has_images and not enable_search:
+                try:
+                    await self._semantic_cache.store(
+                        question,
+                        answer,
+                        tags=["qa"],
+                        metadata={"channel_id": str(channel_id), "user_id": str(user_id)},
+                    )
+                except Exception as cache_err:
+                    logger.debug("Could not store answer in semantic cache: %s", cache_err)
             return answer
 
     async def answer_audio(

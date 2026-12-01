@@ -25,10 +25,14 @@ from .query_parser import (
     limpiar_prefijos_consulta,
 )
 from .reactions import MessageReactionService
+from .decision_router import DecisionRouter
+from .gemini_tools import should_enable_google_search
+from .image_attachments import collect_message_images
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
 from .voice_packet_diag import get_voice_packet_diagnostics
 from .voice_state_monitor import log_voice_client_state, start_voice_client_monitor
+from .voice_wake_detector import VoiceWakeGate
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -127,6 +131,28 @@ async def _handle_insult_penalty(message: discord.Message, question: str, answer
     return ""
 
 
+async def _apply_calibrated_insult_penalty(
+    message: discord.Message,
+    question: str,
+    answer_service: AnswerService,
+) -> str:
+    """Penaliza insultos indirectos o sarcasmo hostil detectados por DecisionRouter."""
+    log_insult(message.author.id, message.author.name, question)
+    logger.warning(
+        "¡INSULTO INDIRECTO DETECTADO (gemini-decision-1)! Usuario: %s (ID: %s) dijo: %r",
+        message.author,
+        message.author.id,
+        question,
+    )
+    await asyncio.sleep(6.0)
+    avatar_url = message.author.display_avatar.url if hasattr(message.author, "display_avatar") else ""
+    ai_critique = await answer_service.critique_avatar(avatar_url)
+    return (
+        f"Analizando tu foto de perfil... {ai_critique} "
+        "Detecté tu hostilidad encubierta antes de gastar ciclos en responderte. "
+    )
+
+
 def _normalize_role_name(name: str) -> str:
     name = name.casefold().replace(":purple_heart:", "purpleheart").replace("💜", "purpleheart")
     return re.sub(r"[^a-z0-9]", "", name)
@@ -215,6 +241,8 @@ def build_bot(
     answer_service: AnswerService | None = None,
     reaction_service: MessageReactionService | None = None,
     prerecorded_responses: PreRecordedResponseManager | None = None,
+    decision_router: DecisionRouter | None = None,
+    voice_wake_gate: VoiceWakeGate | None = None,
 ) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
@@ -223,6 +251,8 @@ def build_bot(
     answer_service = answer_service or AnswerService()
     reaction_service = reaction_service or MessageReactionService()
     prerecorded_responses = prerecorded_responses or PreRecordedResponseManager()
+    decision_router = decision_router or DecisionRouter()
+    voice_wake_gate = voice_wake_gate or VoiceWakeGate()
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
     voice_sinks: dict[int, VoiceConversationSink] = {}
@@ -414,6 +444,52 @@ def build_bot(
         if speaker is None:
             speaker = bot.get_user(user_id)
         user_name = resolve_user_name(speaker)
+        fallback_channel = listening_channels.get(guild_id)
+        if fallback_channel is None and guild is not None:
+            fallback_channel = _announcement_channel(guild)
+        if voice_wake_gate.is_enabled() and hasattr(answer_service, "get_transcribe_fn"):
+            try:
+                should_reply, wake_transcript, clean_voice_q = await voice_wake_gate.gate_utterance(
+                    answer_service.get_transcribe_fn(),
+                    audio_wav,
+                )
+            except Exception as wake_err:
+                diag.record_utterance_stage(
+                    guild_id,
+                    user_id,
+                    "wake_gate_fallback",
+                    detail=type(wake_err).__name__,
+                )
+            else:
+                if not should_reply:
+                    diag.record_utterance_stage(guild_id, user_id, "wake_gate_skipped")
+                    return
+                if is_sexual_query(wake_transcript):
+                    addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+                    await speak_if_connected(
+                        guild_id,
+                        addressed_answer,
+                        fallback_channel=fallback_channel,
+                    )
+                    return
+                try:
+                    answer = await answer_service.answer(
+                        user_id=user_id,
+                        channel_id=guild_id,
+                        question=clean_voice_q or wake_transcript,
+                        user_name=user_name,
+                    )
+                except UserCooldown:
+                    diag.record_utterance_stage(guild_id, user_id, "user_cooldown_ignored")
+                    logger.info("Ignored a voice question during the per-user cooldown.")
+                    return
+                addressed_answer = format_user_reply(user_name, answer)
+                await speak_if_connected(
+                    guild_id,
+                    addressed_answer,
+                    fallback_channel=fallback_channel,
+                )
+                return
         answer_ok = True
         try:
             if hasattr(answer_service, "answer_audio_result"):
@@ -493,6 +569,11 @@ def build_bot(
     async def on_ready() -> None:
         for guild in bot.guilds:
             await sync_guild_commands(guild)
+        preload_fn = getattr(answer_service, "preload_semantic_faqs", None)
+        if callable(preload_fn):
+            task = asyncio.create_task(preload_fn())
+            reaction_tasks.add(task)
+            task.add_done_callback(reaction_tasks.discard)
         if bot.user is not None:
             logger.info("Connected as %s (ID: %s).", bot.user.name, bot.user.id)
 
@@ -1036,18 +1117,23 @@ def build_bot(
             return
 
         user_name = resolve_user_name(message.author)
+        raw_without_mention = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+        use_search = should_enable_google_search(raw_without_mention)
         if is_mentioned:
             question = extraer_consulta(message.content, bot.user.id)
             if question is None:
-                stripped = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
-                if stripped:
+                if raw_without_mention:
                     return
                 question = ""
         elif replied_to_bot:
-            content_cleaned = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
-            question = limpiar_prefijos_consulta(content_cleaned)
+            question = limpiar_prefijos_consulta(raw_without_mention)
         else:
             return
+
+        raw_attachments = getattr(message, "attachments", None)
+        image_parts = await collect_message_images(raw_attachments) if raw_attachments else []
+        if not question and image_parts:
+            question = "Analiza esta imagen adjunta con tu estilo V.E.I.D.A."
 
         if not question:
             empty_reply = format_user_reply(
@@ -1061,7 +1147,8 @@ def build_bot(
             )
             return
 
-        if is_sexual_query(question):
+        decision = await decision_router.evaluate(question)
+        if is_sexual_query(question) or decision.is_sexual:
             addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
             await message.reply(
                 format_reply(addressed_answer),
@@ -1077,8 +1164,10 @@ def build_bot(
             return
 
         insult_roast = await _handle_insult_penalty(message, question, answer_service)
+        if not insult_roast and decision.is_insult:
+            insult_roast = await _apply_calibrated_insult_penalty(message, question, answer_service)
 
-        prerecorded = prerecorded_responses.match(question)
+        prerecorded = None if image_parts else prerecorded_responses.match(question)
         if prerecorded is not None:
             final_prerecorded = (insult_roast + prerecorded) if insult_roast else prerecorded
             addressed_answer = format_user_reply(user_name, final_prerecorded)
@@ -1095,7 +1184,30 @@ def build_bot(
                 )
             return
 
-        if es_consulta_muy_corta(question):
+        if (
+            decision.category == "charla_trivial"
+            and not decision.should_answer
+            and not image_parts
+            and not insult_roast
+        ):
+            trivial_reply = format_user_reply(
+                user_name,
+                "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos.",
+            )
+            await message.reply(
+                format_reply(trivial_reply),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if message.guild is not None:
+                await speak_if_connected(
+                    message.guild.id,
+                    trivial_reply,
+                    fallback_channel=message.channel,
+                )
+            return
+
+        if not image_parts and es_consulta_muy_corta(question):
             short_body = (insult_roast + SHORT_QUERY_REPLY) if insult_roast else SHORT_QUERY_REPLY
             addressed_answer = format_user_reply(user_name, short_body)
             await message.reply(
@@ -1113,11 +1225,17 @@ def build_bot(
 
         async with message.channel.typing():
             try:
+                answer_kwargs: dict[str, object] = {}
+                if use_search:
+                    answer_kwargs["use_search"] = True
+                if image_parts:
+                    answer_kwargs["image_parts"] = image_parts
                 answer = await answer_service.answer(
                     user_id=message.author.id,
                     channel_id=message.channel.id,
                     question=question,
                     user_name=user_name,
+                    **answer_kwargs,
                 )
             except UserCooldown:
                 answer = "Dame un instante antes de la siguiente pregunta. Mis circuitos no son una ventanilla de atención."
