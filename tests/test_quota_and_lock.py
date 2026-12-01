@@ -1423,6 +1423,418 @@ class QuotaAndLockTests(unittest.TestCase):
                 asyncio.run(service.synthesize_speech("Otro texto único"))
             self.assertEqual(tracker.snapshot()["tts"], 1)
 
+    def test_dave_session_status_gates_sink_vad_and_packet_decoder(self) -> None:
+        import asyncio
+        import types as _py_types
+        from enum import Enum
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        class FakeSessionStatus(Enum):
+            inactive = 0
+            pending = 1
+            awaiting_response = 2
+            active = 3
+
+        created_readers: list[object] = []
+        reader_received_udp: list[bytes] = []
+        decoder_pushed: list[object] = []
+
+        try:
+            from discord_bot import dave_voice as _dave_mod
+            from discord_bot import voice_input as _voice_input_mod
+            from discord_bot import voice_state_monitor as _vsm_mod
+            using_stubs = False
+        except ModuleNotFoundError:
+            using_stubs = True
+            _discord_pkg = _py_types.ModuleType("discord")
+            _discord_ext = _py_types.ModuleType("discord.ext")
+            _discord_commands = _py_types.ModuleType("discord.ext.commands")
+            _discord_voice_recv = _py_types.ModuleType("discord.ext.voice_recv")
+            _discord_vr_gateway = _py_types.ModuleType("discord.ext.voice_recv.gateway")
+            _discord_vr_opus = _py_types.ModuleType("discord.ext.voice_recv.opus")
+            _discord_vr_reader = _py_types.ModuleType("discord.ext.voice_recv.reader")
+            _discord_vr_router = _py_types.ModuleType("discord.ext.voice_recv.router")
+            _discord_utils = _py_types.ModuleType("discord.utils")
+
+            class _StubAudioSink:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+            class _StubVoiceRecvClient:
+                def __init__(self, client=None, channel=None) -> None:
+                    self.client = client
+                    self.channel = channel
+
+            class _StubPacketDecoder:
+                def __init__(self, router, ssrc: int) -> None:
+                    self.router = router
+                    self.ssrc = ssrc
+                    self.vc = router.sink.voice_client
+                    self._configured_dave_session = None
+                    self._dave_drop_warned = False
+                    self._cached_id = None
+                    self._last_seq = -1
+                    self._last_ts = -1
+
+                def push_packet(self, packet):
+                    decoder_pushed.append(packet)
+
+            class _StubAudioReader:
+                def __init__(self, sink, voice_client, *, after=None) -> None:
+                    self.sink = sink
+                    self.voice_client = voice_client
+                    self.after = after
+                    created_readers.append(self)
+
+                def callback(self, packet_data: bytes) -> None:
+                    reader_received_udp.append(packet_data)
+
+            class _StubPacketRouter:
+                def __init__(self, sink, reader) -> None:
+                    self.sink = sink
+                    self.reader = reader
+                    self.decoders = {}
+
+            _discord_commands.Bot = object  # type: ignore[attr-defined]
+            _discord_voice_recv.AudioSink = _StubAudioSink  # type: ignore[attr-defined]
+            _discord_voice_recv.VoiceRecvClient = _StubVoiceRecvClient  # type: ignore[attr-defined]
+            _discord_vr_gateway.hook = lambda *a, **kw: None  # type: ignore[attr-defined]
+            _discord_vr_opus.PacketDecoder = _StubPacketDecoder  # type: ignore[attr-defined]
+            _discord_vr_opus.VoiceData = lambda pkt, src, pcm=b"": SimpleNamespace(packet=pkt, source=src, pcm=pcm)  # type: ignore[attr-defined]
+            _discord_vr_reader.AudioReader = _StubAudioReader  # type: ignore[attr-defined]
+            _discord_vr_router.PacketRouter = _StubPacketRouter  # type: ignore[attr-defined]
+            _discord_utils.MISSING = object()  # type: ignore[attr-defined]
+            _discord_pkg.Client = object  # type: ignore[attr-defined]
+            _discord_pkg.ClientException = RuntimeError  # type: ignore[attr-defined]
+            _discord_pkg.abc = SimpleNamespace(Connectable=object)  # type: ignore[attr-defined]
+            _discord_pkg.opus = SimpleNamespace(Encoder=SimpleNamespace(SAMPLES_PER_FRAME=960))  # type: ignore[attr-defined]
+            _discord_pkg.ext = _discord_ext  # type: ignore[attr-defined]
+            _discord_pkg.utils = _discord_utils  # type: ignore[attr-defined]
+            _discord_ext.commands = _discord_commands  # type: ignore[attr-defined]
+            _discord_ext.voice_recv = _discord_voice_recv  # type: ignore[attr-defined]
+
+            stub_modules = {
+                "discord": _discord_pkg,
+                "discord.utils": _discord_utils,
+                "discord.ext": _discord_ext,
+                "discord.ext.commands": _discord_commands,
+                "discord.ext.voice_recv": _discord_voice_recv,
+                "discord.ext.voice_recv.gateway": _discord_vr_gateway,
+                "discord.ext.voice_recv.opus": _discord_vr_opus,
+                "discord.ext.voice_recv.reader": _discord_vr_reader,
+                "discord.ext.voice_recv.router": _discord_vr_router,
+            }
+            with patch.dict(sys.modules, stub_modules):
+                _load_module("discord_bot.voice_packet_diag", SRC_DIR / "discord_bot" / "voice_packet_diag.py")
+                _vsm_mod = _load_module("discord_bot.voice_state_monitor", SRC_DIR / "discord_bot" / "voice_state_monitor.py")
+                _voice_input_mod = _load_module("discord_bot.voice_input", SRC_DIR / "discord_bot" / "voice_input.py")
+                _dave_mod = _load_module("discord_bot.dave_voice", SRC_DIR / "discord_bot" / "dave_voice.py")
+
+        is_dave_session_active = _vsm_mod.is_dave_session_active
+        VoiceConversationSink = _voice_input_mod.VoiceConversationSink
+        DavePacketDecoder = _dave_mod.DavePacketDecoder
+        DaveAudioReader = _dave_mod.DaveAudioReader
+        DaveVoiceRecvClient = _dave_mod.DaveVoiceRecvClient
+
+        # 1. is_dave_session_active cubre todos los estados de SessionStatus y mocks heredados
+        for inactive_status in (
+            FakeSessionStatus.inactive,
+            FakeSessionStatus.pending,
+            FakeSessionStatus.awaiting_response,
+        ):
+            self.assertFalse(
+                is_dave_session_active(
+                    SimpleNamespace(
+                        _connection=SimpleNamespace(
+                            dave_protocol_version=1,
+                            dave_downgraded=False,
+                            dave_session=SimpleNamespace(status=inactive_status, ready=True),
+                        )
+                    )
+                )
+            )
+        self.assertTrue(
+            is_dave_session_active(
+                SimpleNamespace(
+                    _connection=SimpleNamespace(
+                        dave_protocol_version=1,
+                        dave_downgraded=False,
+                        dave_session=SimpleNamespace(status=FakeSessionStatus.active, ready=True),
+                    )
+                )
+            )
+        )
+        self.assertFalse(
+            is_dave_session_active(
+                SimpleNamespace(_connection=SimpleNamespace(dave_protocol_version=1, dave_session=None))
+            )
+        )
+        self.assertTrue(
+            is_dave_session_active(
+                SimpleNamespace(_connection=SimpleNamespace(dave_protocol_version=0, dave_session=None))
+            )
+        )
+        self.assertTrue(
+            is_dave_session_active(
+                SimpleNamespace(_connection=SimpleNamespace(dave_protocol_version=1, dave_downgraded=True, dave_session=None))
+            )
+        )
+        self.assertTrue(is_dave_session_active(SimpleNamespace(is_playing=lambda: False)))
+
+        # 2. VoiceConversationSink descarta paquetes y cancela señales VAD mientras SessionStatus != active
+        async def exercise_sink() -> None:
+            received: list[tuple[int, bytes]] = []
+            member = SimpleNamespace(id=501, bot=False)
+            session = SimpleNamespace(status=FakeSessionStatus.pending, ready=False, can_encrypt=False)
+            conn = SimpleNamespace(dave_protocol_version=1, dave_downgraded=False, dave_session=session)
+            vc = SimpleNamespace(_connection=conn, is_playing=lambda: False)
+            guild = SimpleNamespace(
+                voice_client=vc,
+                get_member=lambda uid: member if uid == member.id else None,
+            )
+            bot = SimpleNamespace(get_guild=lambda gid: guild, get_user=lambda uid: None)
+
+            async def handle(uid: int, wav: bytes) -> None:
+                received.append((uid, wav))
+
+            with patch.object(_voice_input_mod, "SILENCE_WINDOW_SECONDS", 0.05):
+                sink = VoiceConversationSink(bot, 99, handle, raw_packet_window_seconds=0.0)
+                speech = b"\x10\x20" * (_voice_input_mod.MIN_UTTERANCE_BYTES // 2)
+
+                # Durante handshake (inactive / pending / awaiting_response) descarta sin acumular ni programar VAD
+                for st in (FakeSessionStatus.inactive, FakeSessionStatus.pending, FakeSessionStatus.awaiting_response):
+                    session.status = st
+                    sink.write(member, SimpleNamespace(pcm=speech))
+                await asyncio.sleep(0.02)
+                self.assertEqual(sink._buffers, {})
+                self.assertEqual(sink._flush_tasks, {})
+                self.assertEqual(received, [])
+
+                # Una vez active, comienza a acumular y disparar tras el silencio
+                session.status = FakeSessionStatus.active
+                sink.write(member, SimpleNamespace(pcm=speech))
+                await asyncio.sleep(0.08)
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0][0], member.id)
+                self.assertEqual(received[0][1][:4], b"RIFF")
+
+                # Si llega audio estando active y luego cae a pending antes del flush VAD, ignora y descarta el buffer
+                received.clear()
+                sink.write(member, SimpleNamespace(pcm=speech))
+                await asyncio.sleep(0.01)
+                self.assertIn(member.id, sink._buffers)
+                session.status = FakeSessionStatus.pending
+                sink.write(member, SimpleNamespace(pcm=speech))
+                await asyncio.sleep(0.08)
+                self.assertEqual(sink._buffers, {})
+                self.assertEqual(sink._flush_tasks, {})
+                self.assertEqual(received, [])
+
+                sink.cleanup()
+                await asyncio.sleep(0)
+
+        asyncio.run(exercise_sink())
+
+        # 3. DaveAudioReader, DavePacketDecoder y DaveVoiceRecvClient._is_conn_dave_ready respetan SessionStatus.active
+        member = SimpleNamespace(id=777)
+        session = SimpleNamespace(
+            status=FakeSessionStatus.awaiting_response,
+            ready=True,
+            can_encrypt=True,
+            can_passthrough=lambda uid: True,
+            decrypt=MagicMock(return_value=b"plain"),
+        )
+        conn = SimpleNamespace(dave_protocol_version=1, dave_downgraded=False, dave_session=session)
+        self.assertFalse(DaveVoiceRecvClient._is_conn_dave_ready(conn))
+
+        fake_vc = SimpleNamespace(
+            _connection=conn,
+            guild=SimpleNamespace(id=44, get_member=lambda uid: member),
+            client=SimpleNamespace(get_user=lambda uid: None),
+            _get_id_from_ssrc=lambda ssrc: member.id,
+        )
+        fake_sink = SimpleNamespace(voice_client=fake_vc, wants_opus=lambda: False)
+        fake_router = SimpleNamespace(sink=fake_sink)
+
+        decoded_calls: list[object] = []
+        with (
+            patch.object(_dave_mod, "has_dave", True),
+            patch.object(_dave_mod, "MediaType", SimpleNamespace(audio="audio")),
+            patch.object(_dave_mod, "VoiceData", lambda pkt, src, pcm=b"": SimpleNamespace(packet=pkt, source=src, pcm=pcm)),
+        ):
+            decoder = DavePacketDecoder(fake_router, 321)
+            decoder._get_cached_member = lambda: member
+            decoder._decode_packet = lambda pkt: (decoded_calls.append(pkt) or pkt, b"pcm")
+            decoder._drop_packet = lambda pkt, warn_dave=False: SimpleNamespace(packet=pkt, source=None, pcm=b"")
+
+            pkt_handshake = SimpleNamespace(sequence=1, timestamp=960, decrypted_data=b"cipher", is_silence=lambda: False)
+            out_handshake = decoder._process_packet(pkt_handshake)
+            self.assertIsNone(out_handshake.source)
+            self.assertEqual(session.decrypt.call_count, 0)
+            self.assertEqual(decoded_calls, [])
+
+            if using_stubs:
+                decoder.push_packet(pkt_handshake)
+                self.assertEqual(decoder_pushed, [])
+
+                reader = DaveAudioReader(fake_sink, fake_vc)
+                reader.callback(b"raw-rtp-handshake")
+                self.assertEqual(reader_received_udp, [])
+
+            # Transición a active -> desbloquea decrypt, push_packet, reader.callback y readiness
+            session.status = FakeSessionStatus.active
+            self.assertTrue(DaveVoiceRecvClient._is_conn_dave_ready(conn))
+
+            pkt_active = SimpleNamespace(sequence=2, timestamp=1920, decrypted_data=b"cipher2", is_silence=lambda: False)
+            out_active = decoder._process_packet(pkt_active)
+            self.assertEqual(out_active.source, member)
+            self.assertEqual(session.decrypt.call_count, 1)
+            self.assertEqual(len(decoded_calls), 1)
+
+            if using_stubs:
+                decoder.push_packet(pkt_active)
+                self.assertEqual(decoder_pushed, [pkt_active])
+
+                reader.callback(b"raw-rtp-active")
+                self.assertEqual(reader_received_udp, [b"raw-rtp-active"])
+
+    def test_verbose_voice_diagnostics_hidden_by_default_and_enabled_by_debug_voice(self) -> None:
+        import asyncio
+        import logging
+        import types as _py_types
+        from types import SimpleNamespace
+
+        try:
+            from discord_bot import voice_input as _voice_input_mod
+            from discord_bot import voice_packet_diag as _vpd_mod
+            from discord_bot import voice_state_monitor as _vsm_mod
+        except ModuleNotFoundError:
+            _discord_pkg = _py_types.ModuleType("discord")
+            _discord_ext = _py_types.ModuleType("discord.ext")
+            _discord_commands = _py_types.ModuleType("discord.ext.commands")
+            _discord_voice_recv = _py_types.ModuleType("discord.ext.voice_recv")
+
+            class _StubAudioSink:
+                pass
+
+            _discord_commands.Bot = object  # type: ignore[attr-defined]
+            _discord_voice_recv.AudioSink = _StubAudioSink  # type: ignore[attr-defined]
+            _discord_pkg.ext = _discord_ext  # type: ignore[attr-defined]
+            _discord_ext.commands = _discord_commands  # type: ignore[attr-defined]
+            _discord_ext.voice_recv = _discord_voice_recv  # type: ignore[attr-defined]
+            stub_modules = {
+                "discord": _discord_pkg,
+                "discord.ext": _discord_ext,
+                "discord.ext.commands": _discord_commands,
+                "discord.ext.voice_recv": _discord_voice_recv,
+            }
+            with patch.dict(sys.modules, stub_modules):
+                _vpd_mod = _load_module("discord_bot.voice_packet_diag", SRC_DIR / "discord_bot" / "voice_packet_diag.py")
+                _vsm_mod = _load_module("discord_bot.voice_state_monitor", SRC_DIR / "discord_bot" / "voice_state_monitor.py")
+                _voice_input_mod = _load_module("discord_bot.voice_input", SRC_DIR / "discord_bot" / "voice_input.py")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DEBUG_VOICE", "VOICE_STATE_MONITOR_ENABLED", "VOICE_PACKET_DIAG_ENABLED"}
+        }
+
+        async def run_check() -> None:
+            member = SimpleNamespace(id=123, bot=False)
+            vc = SimpleNamespace(
+                guild=SimpleNamespace(id=1),
+                channel=SimpleNamespace(id=2, members=[member]),
+                _connection=SimpleNamespace(
+                    state=SimpleNamespace(name="connected"),
+                    dave_protocol_version=1,
+                    dave_downgraded=False,
+                    dave_pending_transitions={},
+                    connected_user_ids={123},
+                    dave_session=SimpleNamespace(ready=True, can_encrypt=True, status="ACTIVE", epoch=1),
+                    secret_key=b"x",
+                    ws=object(),
+                ),
+                is_connected=lambda: True,
+                is_listening=lambda: True,
+                is_playing=lambda: False,
+            )
+            guild = SimpleNamespace(voice_client=vc, get_member=lambda uid: member)
+            bot = SimpleNamespace(get_guild=lambda gid: guild, get_user=lambda uid: None)
+
+            async def noop_handler(uid: int, wav: bytes) -> None:
+                return None
+
+            # 1. Producción por defecto (sin DEBUG_VOICE): ocultos todos los TEMP_* y sin tasks de monitoreo
+            with patch.dict(os.environ, clean_env, clear=True):
+                self.assertFalse(_vpd_mod.is_debug_voice_enabled())
+                self.assertFalse(_vpd_mod.is_voice_packet_diag_enabled())
+                self.assertFalse(_vsm_mod.is_voice_monitor_enabled())
+                self.assertIsNone(_vsm_mod.start_voice_client_monitor(vc))
+
+                diag = _vpd_mod.VoicePacketDiagnostics(report_interval_seconds=0.0)
+                with (
+                    self.assertNoLogs("discord_bot.voice_state_monitor", level=logging.DEBUG),
+                    self.assertNoLogs("discord_bot.voice_packet_diag", level=logging.DEBUG),
+                    self.assertNoLogs("discord_bot.voice_input", level=logging.DEBUG),
+                ):
+                    _vsm_mod.log_voice_client_state(vc, event="join")
+                    await _vsm_mod.watch_voice_client_state(vc, interval=0.01, duration=0.03)
+                    diag.record_dave_drop(1, 123, "session_is_none", session_is_none=True, ready=False, protocol_version=1)
+                    diag.record_dave_decrypt(1, 123, 40)
+                    diag.record_sink_packet(1, 123, b"\x01\x02\x03\x04" * 20)
+                    diag.record_utterance_stage(1, 123, "forwarded_to_ai")
+
+                    sink = _voice_input_mod.VoiceConversationSink(
+                        bot, 1, noop_handler, diagnostics=diag, raw_packet_window_seconds=0.02
+                    )
+                    self.assertIsNone(sink._raw_diag_task)
+                    sink.write(member, SimpleNamespace(pcm=b"\x01\x02\x03\x04" * 20))
+                    await asyncio.sleep(0.03)
+                    sink.cleanup()
+                    await asyncio.sleep(0)
+
+            # 2. DEBUG_VOICE=0 explícito también mantiene todo silencioso
+            with patch.dict(os.environ, {**clean_env, "DEBUG_VOICE": "0"}, clear=True):
+                self.assertFalse(_vpd_mod.is_debug_voice_enabled())
+                self.assertFalse(_vpd_mod.is_voice_packet_diag_enabled())
+                self.assertFalse(_vsm_mod.is_voice_monitor_enabled())
+
+            # 3. DEBUG_VOICE=1 habilita TEMP_VOICE_STATE, TEMP_VOICE_DIAG y TEMP_RAW_PACKET_WINDOW
+            with patch.dict(os.environ, {**clean_env, "DEBUG_VOICE": "1"}, clear=True):
+                self.assertTrue(_vpd_mod.is_debug_voice_enabled())
+                self.assertTrue(_vpd_mod.is_voice_packet_diag_enabled())
+                self.assertTrue(_vsm_mod.is_voice_monitor_enabled())
+
+                diag_on = _vpd_mod.VoicePacketDiagnostics(report_interval_seconds=0.0)
+                with (
+                    self.assertLogs("discord_bot.voice_state_monitor", level="INFO") as state_logs,
+                    self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as diag_logs,
+                    self.assertLogs("discord_bot.voice_input", level="INFO") as win_logs,
+                ):
+                    _vsm_mod.log_voice_client_state(vc, event="join")
+                    diag_on.record_dave_decrypt(1, 123, 40)
+                    sink_on = _voice_input_mod.VoiceConversationSink(
+                        bot, 1, noop_handler, diagnostics=diag_on, raw_packet_window_seconds=0.02
+                    )
+                    self.assertIsNotNone(sink_on._raw_diag_task)
+                    sink_on.write(
+                        member,
+                        SimpleNamespace(
+                            pcm=b"\x01\x02\x03\x04" * 20,
+                            packet=SimpleNamespace(decrypted_data=b"opus"),
+                        ),
+                    )
+                    await asyncio.sleep(0.04)
+                    sink_on.cleanup()
+                    await asyncio.sleep(0)
+
+                self.assertIn("TEMP_VOICE_STATE", "\n".join(state_logs.output))
+                self.assertIn("TEMP_VOICE_DIAG", "\n".join(diag_logs.output))
+                self.assertIn("TEMP_RAW_PACKET_WINDOW", "\n".join(win_logs.output))
+
+        asyncio.run(run_check())
+
 
 if __name__ == "__main__":
     unittest.main()

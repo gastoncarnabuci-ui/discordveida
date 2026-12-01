@@ -11,7 +11,7 @@ from discord.ext import voice_recv
 from discord.utils import MISSING
 
 from .voice_packet_diag import get_voice_packet_diagnostics
-from .voice_state_monitor import log_voice_client_state
+from .voice_state_monitor import is_dave_session_active, log_voice_client_state
 
 try:
     import davey
@@ -485,6 +485,21 @@ class DavePacketDecoder(PacketDecoder):
         self._last_ts = packet.timestamp
         return VoiceData(packet, None, pcm=b"")
 
+    def push_packet(self, packet: Any) -> Any:
+        conn = getattr(getattr(self, "vc", None), "_connection", None)
+        if not is_dave_session_active(conn):
+            seq = getattr(packet, "sequence", None)
+            ts = getattr(packet, "timestamp", None)
+            if seq is not None:
+                self._last_seq = seq
+            if ts is not None:
+                self._last_ts = ts
+            return None
+        parent_push = getattr(super(), "push_packet", None)
+        if callable(parent_push):
+            return parent_push(packet)
+        return None
+
     def _process_packet(self, packet: Any) -> Any:
         pcm = None
         diag = get_voice_packet_diagnostics()
@@ -501,8 +516,37 @@ class DavePacketDecoder(PacketDecoder):
         conn = self.vc._connection
         session = self._sync_dave_session()
         dave_version = getattr(conn, "dave_protocol_version", 0)
+        downgraded = bool(getattr(conn, "dave_downgraded", False))
+        raw_status = getattr(session, "status", None) if session is not None else None
         is_silence = packet.is_silence()
         payload = getattr(packet, "decrypted_data", None)
+
+        if dave_version > 0 and not downgraded:
+            if session is None:
+                diag.record_dave_drop(
+                    guild_id,
+                    member.id,
+                    "session_is_none",
+                    session_is_none=True,
+                    ready=False,
+                    protocol_version=dave_version,
+                )
+                return self._drop_dave_warmup_packet(packet, reason="session_is_none")
+            if raw_status is not None and not is_dave_session_active(conn):
+                is_ready = bool(getattr(session, "ready", False))
+                diag.record_dave_drop(
+                    guild_id,
+                    member.id,
+                    "session_not_active",
+                    session_is_none=False,
+                    ready=is_ready,
+                    protocol_version=dave_version,
+                )
+                return self._drop_dave_warmup_packet(
+                    packet,
+                    reason="session_not_active",
+                    session_ready=is_ready,
+                )
 
         if not is_silence and payload and bytes(payload) != b"\xf8\xff\xfe":
             if session is None:
@@ -637,6 +681,14 @@ class DaveAudioReader(AudioReader):
         super().__init__(sink, voice_client, after=after)
         self.packet_router = DavePacketRouter(sink, self)
 
+    def callback(self, packet_data: bytes) -> None:
+        conn = getattr(getattr(self, "voice_client", None), "_connection", None)
+        if not is_dave_session_active(conn):
+            return
+        parent_callback = getattr(super(), "callback", None)
+        if callable(parent_callback):
+            parent_callback(packet_data)
+
 
 class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
     """VoiceRecvClient with davey >= 0.2.0 handshake and packet decryption fixes."""
@@ -734,7 +786,7 @@ class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
         session = getattr(conn, "dave_session", None)
         return bool(
             session is not None
-            and getattr(session, "ready", False)
+            and is_dave_session_active(conn)
             and getattr(session, "can_encrypt", True)
         )
 

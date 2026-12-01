@@ -17,6 +17,7 @@ from .voice_packet_diag import (
     get_voice_packet_diagnostics,
     is_voice_packet_diag_enabled,
 )
+from .voice_state_monitor import is_dave_session_active
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,8 @@ class VoiceConversationSink(voice_recv.AudioSink):
     ) -> bytes | None:
         """TEMP DIAGNOSTIC HOOK: intercept raw incoming VoiceData packets for 30s window stats."""
         pcm = getattr(data, "pcm", None)
+        if not is_voice_packet_diag_enabled():
+            return pcm
         raw_packet = getattr(data, "packet", None)
         decrypted_payload = getattr(raw_packet, "decrypted_data", None)
         pcm_len = len(pcm) if pcm else 0
@@ -189,7 +192,28 @@ class VoiceConversationSink(voice_recv.AudioSink):
         except asyncio.CancelledError:
             return
 
+    def _get_voice_client(self) -> object | None:
+        guild = self._bot.get_guild(self._guild_id)
+        if guild is not None:
+            vc = getattr(guild, "voice_client", None)
+            if vc is not None:
+                return vc
+        return getattr(self, "voice_client", None)
+
+    def _is_dave_session_active(self, voice_client: object | None = None) -> bool:
+        vc = voice_client if voice_client is not None else self._get_voice_client()
+        if vc is None:
+            return False
+        return is_dave_session_active(vc)
+
     def write(self, user: discord.Member | discord.User | None, data: object) -> None:
+        if self._closed or not self._is_dave_session_active():
+            if user is not None and not getattr(user, "bot", False):
+                try:
+                    self._loop.call_soon_threadsafe(self._discard_buffer, user.id)
+                except RuntimeError:
+                    pass
+            return
         pcm = self._intercept_raw_packet(user, data)
         if user is None:
             if pcm:
@@ -209,9 +233,9 @@ class VoiceConversationSink(voice_recv.AudioSink):
         if self._closed:
             return
 
-        guild = self._bot.get_guild(self._guild_id)
-        voice_client = guild.voice_client if guild is not None else None
-        if voice_client is None:
+        voice_client = self._get_voice_client()
+        if voice_client is None or not self._is_dave_session_active(voice_client):
+            self._discard_buffer(user_id)
             return
         if voice_client.is_playing():
             self._diagnostics.record_sink_barge_in_drop(self._guild_id, user_id)
@@ -257,7 +281,7 @@ class VoiceConversationSink(voice_recv.AudioSink):
                 task.cancel()
 
         pcm = bytes(self._buffers.pop(user_id, b""))
-        if self._closed:
+        if self._closed or not self._is_dave_session_active():
             return
         if len(pcm) < MIN_UTTERANCE_BYTES:
             if pcm:

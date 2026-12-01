@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import io
+import os
 import tempfile
 import unittest
 import wave
@@ -634,7 +635,10 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.04)
 
         stop_event = asyncio.Event()
-        with self.assertLogs("discord_bot.voice_state_monitor", level="INFO") as captured:
+        with (
+            patch.dict(os.environ, {"DEBUG_VOICE": "1"}),
+            self.assertLogs("discord_bot.voice_state_monitor", level="INFO") as captured,
+        ):
             mutator = asyncio.create_task(mutate_state())
             monitor = asyncio.create_task(
                 watch_voice_client_state(vc, interval=0.015, duration=0.3, stop_event=stop_event)
@@ -786,7 +790,10 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(invalid_info.is_valid_audio)
 
         diag = VoicePacketDiagnostics(report_interval_seconds=0.0)
-        with self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as captured:
+        with (
+            patch.dict(os.environ, {"DEBUG_VOICE": "1"}),
+            self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as captured,
+        ):
             diag.record_dave_drop(
                 10,
                 20,
@@ -950,14 +957,17 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         async def handle(user_id: int, wav: bytes) -> None:
             return None
 
-        sink = VoiceConversationSink(
-            bot,
-            42,
-            handle,
-            diagnostics=diag,
-            raw_packet_window_seconds=0.04,
-        )
-        with self.assertLogs("discord_bot.voice_input", level="INFO") as captured:
+        with (
+            patch.dict(os.environ, {"DEBUG_VOICE": "1"}),
+            self.assertLogs("discord_bot.voice_input", level="INFO") as captured,
+        ):
+            sink = VoiceConversationSink(
+                bot,
+                42,
+                handle,
+                diagnostics=diag,
+                raw_packet_window_seconds=0.04,
+            )
             sink.write(
                 member,
                 SimpleNamespace(
@@ -970,8 +980,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             diag.record_dave_drop(42, member.id, "session_is_none", session_is_none=True, ready=False, protocol_version=1)
             await asyncio.sleep(0.06)
 
-        sink.cleanup()
-        await asyncio.sleep(0)
+            sink.cleanup()
+            await asyncio.sleep(0)
         joined = "\n".join(captured.output)
         self.assertIn("TEMP_RAW_PACKET_WINDOW", joined)
         self.assertIn("sink_packets=1 sink_pcm_bytes=80 raw_decrypted_payload_bytes=10", joined)
@@ -1441,7 +1451,10 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out_silence.source, member)
             self.assertEqual(session.decrypt.call_count, 0)
 
-            with self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as diag_logs:
+            with (
+                patch.dict(os.environ, {"DEBUG_VOICE": "1"}),
+                self.assertLogs("discord_bot.voice_packet_diag", level="INFO") as diag_logs,
+            ):
                 for seq in range(2, 6):
                     pkt = SimpleNamespace(sequence=seq, timestamp=seq * 960, decrypted_data=b"cipher", is_silence=lambda: False)
                     decoder._process_packet(pkt)
@@ -1724,6 +1737,79 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             interaction.response.send_message.assert_awaited_once()
             self.assertTrue(interaction.response.send_message.await_args.args[0].startswith("Gaston, "))
             self.assertEqual(tracker.snapshot()["text"], 0)
+
+    async def test_sink_and_dave_decoder_drop_packets_until_session_status_active(self) -> None:
+        from enum import Enum
+        from discord_bot import dave_voice
+
+        class FakeSessionStatus(Enum):
+            inactive = 0
+            pending = 1
+            awaiting_response = 2
+            active = 3
+
+        received: list[tuple[int, bytes]] = []
+        member = SimpleNamespace(id=654, bot=False)
+        session = SimpleNamespace(
+            status=FakeSessionStatus.pending,
+            ready=False,
+            can_encrypt=False,
+            can_passthrough=lambda uid: True,
+            decrypt=MagicMock(return_value=b"decrypted-audio"),
+        )
+        conn = SimpleNamespace(
+            dave_protocol_version=1,
+            dave_downgraded=False,
+            dave_session=session,
+        )
+        vc = SimpleNamespace(
+            _connection=conn,
+            guild=SimpleNamespace(id=33, get_member=lambda uid: member if uid == member.id else None),
+            client=SimpleNamespace(get_user=lambda uid: None),
+            _get_id_from_ssrc=lambda ssrc: member.id,
+            is_playing=lambda: False,
+        )
+        guild = SimpleNamespace(voice_client=vc, get_member=lambda uid: member if uid == member.id else None)
+        bot = SimpleNamespace(get_guild=lambda gid: guild, get_user=lambda uid: None)
+
+        async def handle(uid: int, wav: bytes) -> None:
+            received.append((uid, wav))
+
+        with patch.object(voice_input, "SILENCE_WINDOW_SECONDS", 0.05):
+            sink = VoiceConversationSink(bot, 33, handle)
+            pcm = b"\x05\x06" * (MIN_UTTERANCE_BYTES // 2)
+            sink.write(member, SimpleNamespace(pcm=pcm))
+            await asyncio.sleep(0.08)
+            self.assertEqual(received, [])
+
+            session.status = FakeSessionStatus.active
+            session.ready = True
+            session.can_encrypt = True
+            sink.write(member, SimpleNamespace(pcm=pcm))
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(received), 1)
+            sink.cleanup()
+            await asyncio.sleep(0)
+
+        fake_router = SimpleNamespace(sink=SimpleNamespace(voice_client=vc, wants_opus=lambda: True))
+        with (
+            patch.object(dave_voice, "has_dave", True),
+            patch.object(dave_voice, "MediaType", SimpleNamespace(audio="audio")),
+            patch.object(dave_voice, "VoiceData", lambda pkt, src, pcm=b"": SimpleNamespace(packet=pkt, source=src, pcm=pcm)),
+        ):
+            decoder = dave_voice.DavePacketDecoder(fake_router, 42)
+            decoder._get_cached_member = lambda: member
+            decoder._drop_packet = lambda pkt, warn_dave=False: SimpleNamespace(packet=pkt, source=None, pcm=b"")
+
+            session.status = FakeSessionStatus.awaiting_response
+            out_wait = decoder._process_packet(SimpleNamespace(sequence=1, timestamp=960, decrypted_data=b"cipher", is_silence=lambda: False))
+            self.assertIsNone(out_wait.source)
+            self.assertEqual(session.decrypt.call_count, 0)
+
+            session.status = FakeSessionStatus.active
+            out_ok = decoder._process_packet(SimpleNamespace(sequence=2, timestamp=1920, decrypted_data=b"cipher", is_silence=lambda: False))
+            self.assertEqual(out_ok.source, member)
+            self.assertEqual(session.decrypt.call_count, 1)
 
 
 if __name__ == "__main__":

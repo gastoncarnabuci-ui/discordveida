@@ -8,14 +8,64 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .voice_packet_diag import get_voice_packet_diagnostics
+from .voice_packet_diag import get_voice_packet_diagnostics, is_debug_voice_enabled
 
 logger = logging.getLogger("discord_bot.voice_state_monitor")
 
 
 def is_voice_monitor_enabled() -> bool:
-    raw = os.getenv("VOICE_STATE_MONITOR_ENABLED", "1").strip().casefold()
-    return raw not in {"0", "false", "no", "off"}
+    raw_debug = os.getenv("DEBUG_VOICE", "").strip()
+    if raw_debug:
+        return is_debug_voice_enabled()
+    raw = os.getenv("VOICE_STATE_MONITOR_ENABLED", "0").strip().casefold()
+    return raw in {"1", "true", "yes", "on", "debug"}
+
+
+def is_dave_session_active(target: Any) -> bool:
+    """Return True when DAVE E2EE is disabled/downgraded or SessionStatus is active.
+
+    Accepts a VoiceClient (with ``_connection``), a VoiceConnectionState, or a
+    lightweight test mock lacking ``_connection`` / ``status``.
+    """
+    if target is None:
+        return False
+    if hasattr(target, "_connection"):
+        conn = getattr(target, "_connection", None)
+        if conn is None:
+            return False
+    elif not (
+        hasattr(target, "dave_session")
+        or hasattr(target, "dave_protocol_version")
+        or hasattr(target, "dave_downgraded")
+    ):
+        # Non-DAVE mock voice client (e.g., SimpleNamespace(is_playing=lambda: False))
+        return True
+    else:
+        conn = target
+
+    if bool(getattr(conn, "dave_downgraded", False)):
+        return True
+    dave_version = getattr(conn, "dave_protocol_version", None)
+    if isinstance(dave_version, int) and dave_version == 0:
+        return True
+    if dave_version is None and not hasattr(conn, "dave_session"):
+        return True
+
+    session = getattr(conn, "dave_session", None)
+    if session is None:
+        return False
+
+    raw_status = getattr(session, "status", None)
+    if raw_status is not None:
+        status_name = (
+            (getattr(raw_status, "name", None) or str(raw_status))
+            .split(".")[-1]
+            .strip()
+            .casefold()
+        )
+        return status_name == "active"
+
+    return bool(getattr(session, "ready", False))
 
 
 @dataclass(frozen=True)

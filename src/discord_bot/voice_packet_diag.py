@@ -22,9 +22,26 @@ DEFAULT_DIAG_FILE = "data/voice_diagnostics.json"
 DEFAULT_PERSIST_INTERVAL_SECONDS = 1.0
 
 
+_DEBUG_VOICE_TRUTHY = {"1", "true", "yes", "on", "debug"}
+_DEBUG_VOICE_FALSY = {"0", "false", "no", "off"}
+
+
+def is_debug_voice_enabled() -> bool:
+    """Return True only when verbose voice diagnostics are enabled via DEBUG_VOICE."""
+    raw = os.getenv("DEBUG_VOICE", "").strip().casefold()
+    if raw in _DEBUG_VOICE_TRUTHY:
+        return True
+    if raw in _DEBUG_VOICE_FALSY:
+        return False
+    return False
+
+
 def is_voice_packet_diag_enabled() -> bool:
-    raw = os.getenv("VOICE_PACKET_DIAG_ENABLED", "1").strip().casefold()
-    return raw not in {"0", "false", "no", "off"}
+    raw_debug = os.getenv("DEBUG_VOICE", "").strip()
+    if raw_debug:
+        return is_debug_voice_enabled()
+    raw = os.getenv("VOICE_PACKET_DIAG_ENABLED", "0").strip().casefold()
+    return raw in _DEBUG_VOICE_TRUTHY
 
 
 @dataclass(frozen=True)
