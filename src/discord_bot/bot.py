@@ -1071,7 +1071,7 @@ def build_bot(
             "`/analizarurl`: lee y resume una página web (`url_context`).\n"
             "`/mapa`: busca lugares y enlaces de Google Maps (`google_maps`).\n"
             "`/pensar`: razonamiento profundo con `gemini-4-hydrogen`.\n"
-            "`/transcribir`: transcribe un audio o nota de voz (`gemini-3.5-transcribe`).\n"
+            "`/transcribir`: transcribe un audio o nota de voz (`gemini-3.1-flash-lite`).\n"
             "`/analizarimagen`: analiza una imagen adjunta con visión multimodal.\n"
             "`/dueto`: mini-diálogo hablado a 2 voces (`gemini-3.8-flash-tts`).\n"
             "`/dibujar`: gráficos PNG gratis con `code_execution` (alternativa a Nano Banana).\n"

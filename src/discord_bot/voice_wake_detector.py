@@ -18,7 +18,7 @@ except ModuleNotFoundError:  # pragma: no cover - entornos sin google-genai inst
 
 logger = logging.getLogger(__name__)
 
-TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+TRANSCRIBE_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_VAD_RMS_THRESHOLD = 180.0
 
 _WAKE_PHONETIC_RE = re.compile(
@@ -81,7 +81,7 @@ def _parse_rms_threshold() -> float:
 
 
 class VoiceWakeGate:
-    """Etapa previa en /escuchar: VAD RMS -> gemini-3.5-transcribe -> chequeo local de wake word."""
+    """Etapa previa en /escuchar: VAD RMS -> gemini-3.1-flash-lite -> chequeo local de wake word."""
 
     def __init__(
         self,
@@ -107,7 +107,7 @@ class VoiceWakeGate:
         return raw not in {"0", "false", "no", "off"}
 
     async def transcribe_plain(self, generate_fn: Any, audio_wav: bytes) -> str | None:
-        """Transcribe audio a texto plano usando `gemini-3.5-transcribe` (sin JSON)."""
+        """Transcribe audio a texto plano usando `gemini-3.1-flash-lite` (sin JSON)."""
         prompt_text = (
             "Transcribe exactamente lo que se dice en este audio en español. "
             "Devuelve únicamente el texto transcrito, sin explicaciones ni formato JSON. "
@@ -163,7 +163,7 @@ class VoiceWakeGate:
 
         transcript = await self.transcribe_plain(generate_fn, audio_wav)
         if transcript is None:
-            # Fallback seguro: si falla gemini-3.5-transcribe, permitir flujo original
+            # Fallback seguro: si falla la pre-transcripción, permitir flujo original
             raise RuntimeError("Transcription stage failed")
 
         if not transcript or not contains_wake_word(transcript):

@@ -50,7 +50,7 @@ LIVE_TRANSLATE_MODEL = (
     or "gemini-3.5-live-translate-preview"
 )
 THINKING_MODEL = os.getenv("GEMINI_THINKING_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
-TRANSCRIBE_MODEL = os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip() or "gemini-3.5-transcribe"
+TRANSCRIBE_MODEL = os.getenv("GEMINI_TRANSCRIBE_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 MULTI_SPEAKER_TTS_MODEL = (
     os.getenv("GEMINI_MULTI_TTS_MODEL", DEFAULT_FALLBACK_TTS_MODEL).strip()
     or DEFAULT_FALLBACK_TTS_MODEL

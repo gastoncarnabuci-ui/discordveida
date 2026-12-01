@@ -720,12 +720,13 @@ class QuotaAndLockTests(unittest.TestCase):
 
         gate = VoiceWakeGate(rms_threshold=180.0, enabled=True)
 
-        # Silencio -> corta antes de llamar a gemini-3.5-transcribe
+        # Silencio -> corta antes de llamar al modelo de transcripción
         ok_silent, _, _ = asyncio.run(gate.gate_utterance(fake_transcribe_with_wake, silent_wav))
         self.assertFalse(ok_silent)
         self.assertEqual(calls, [])
 
-        # Audio fuerte sin wake word -> transcribe con gemini-3.5-transcribe y corta sin gastar LLM
+        # Audio fuerte sin wake word -> transcribe con gemini-3.1-flash-lite y corta sin gastar LLM
+        self.assertEqual(TRANSCRIBE_MODEL, "gemini-3.1-flash-lite")
         ok_no_wake, transcript_nw, _ = asyncio.run(gate.gate_utterance(fake_transcribe_no_wake, loud_wav))
         self.assertFalse(ok_no_wake)
         self.assertIn("partido", transcript_nw)

@@ -238,7 +238,7 @@ def register_free_tier_commands(
 
     @bot.tree.command(
         name="transcribir",
-        description="Transcribe un archivo o nota de voz adjunta con gemini-3.5-transcribe.",
+        description="Transcribe un archivo o nota de voz adjunta con gemini-3.1-flash-lite.",
     )
     @app_commands.describe(archivo="Archivo de audio (.wav, .mp3, .ogg, .webm, .m4a, .flac)")
     async def transcribir_cmd(
