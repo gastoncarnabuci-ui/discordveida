@@ -1342,12 +1342,8 @@ class QuotaAndLockTests(unittest.TestCase):
                 return None
 
             tts_calls: list[dict[str, object]] = []
-            holding_calls: list[str] = []
 
-            async def holding_cb(phrase: str) -> None:
-                holding_calls.append(phrase)
-
-            # 2. answer_audio_result no lanza NameError en canned_voice ni desperdicia holding_callback
+            # 2. answer_audio_result no lanza NameError en canned_voice y devuelve respuestas limpias
             audio_answers = iter(
                 [
                     SimpleNamespace(text='{"transcript":"Veida, hola","answer":"Respuesta larga"}'),
@@ -1389,18 +1385,17 @@ class QuotaAndLockTests(unittest.TestCase):
             )
 
             canned_text, canned_ok = asyncio.run(
-                service.answer_audio_result(1, 2, b"RIFFfake", holding_callback=holding_cb)
+                service.answer_audio_result(1, 2, b"RIFFfake")
             )
             self.assertTrue(canned_ok)
             self.assertIn("presupuesto gratuito", canned_text.lower())
 
             service._last_request.clear()
             gen_text, gen_ok = asyncio.run(
-                service.answer_audio_result(1, 2, b"RIFFfake", holding_callback=holding_cb)
+                service.answer_audio_result(1, 2, b"RIFFfake")
             )
             self.assertTrue(gen_ok)
             self.assertEqual(gen_text, "Una fuerza fundamental.")
-            self.assertEqual(holding_calls, [])
 
             # 3. synthesize_speech usa prebuilt_voice_config y cae a fallback_tts_model limpio si falla el primario
             wav_out = asyncio.run(service.synthesize_speech(gen_text))
@@ -1734,11 +1729,7 @@ class QuotaAndLockTests(unittest.TestCase):
                 _vsm_mod = _load_module("discord_bot.voice_state_monitor", SRC_DIR / "discord_bot" / "voice_state_monitor.py")
                 _voice_input_mod = _load_module("discord_bot.voice_input", SRC_DIR / "discord_bot" / "voice_input.py")
 
-        clean_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {"DEBUG_VOICE", "VOICE_STATE_MONITOR_ENABLED", "VOICE_PACKET_DIAG_ENABLED"}
-        }
+        clean_env = {k: v for k, v in os.environ.items() if k != "DEBUG_VOICE"}
 
         async def run_check() -> None:
             member = SimpleNamespace(id=123, bot=False)

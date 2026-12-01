@@ -542,7 +542,6 @@ class AnswerService:
         audio_wav: bytes,
         *,
         user_name: str | None = None,
-        holding_callback: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[str, bool]:
         """Understand one short voice utterance and return `(text, ok)`."""
         if not audio_wav:

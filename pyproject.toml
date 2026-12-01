@@ -2,7 +2,7 @@
 name = "discord-answers-bot"
 version = "0.1.0"
 description = "A sarcastic Spanish-language Discord bot that answers questions with care."
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "davey>=0.2.0",
     "discord-ext-voice-recv-dave @ git+https://github.com/Boschaynamo/discord-ext-voice-recv-dave.git@f19aff9e5832d79dd93c192edef9e251f549ebe4",

@@ -14,11 +14,7 @@ logger = logging.getLogger("discord_bot.voice_state_monitor")
 
 
 def is_voice_monitor_enabled() -> bool:
-    raw_debug = os.getenv("DEBUG_VOICE", "").strip()
-    if raw_debug:
-        return is_debug_voice_enabled()
-    raw = os.getenv("VOICE_STATE_MONITOR_ENABLED", "0").strip().casefold()
-    return raw in {"1", "true", "yes", "on", "debug"}
+    return is_debug_voice_enabled()
 
 
 def is_dave_session_active(target: Any) -> bool:

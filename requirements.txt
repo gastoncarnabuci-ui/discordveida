@@ -10,7 +10,7 @@ cffi==2.1.1
 charset-normalizer==3.5.3
 cryptography==50.0.2
 davey==0.2.0
--e file:///home/runner/workspace
+-e .
 discord-ext-voice-recv-dave @ git+https://github.com/Boschaynamo/discord-ext-voice-recv-dave.git@f19aff9e5832d79dd93c192edef9e251f549ebe4
 discord-py==2.7.1
 distro==1.9.0

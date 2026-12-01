@@ -548,81 +548,36 @@ class DavePacketDecoder(PacketDecoder):
                     session_ready=is_ready,
                 )
 
-        if not is_silence and payload and bytes(payload) != b"\xf8\xff\xfe":
-            if session is None:
-                if dave_version > 0:
-                    diag.record_dave_drop(
-                        guild_id,
-                        member.id,
-                        "session_is_none",
-                        session_is_none=True,
-                        ready=False,
-                        protocol_version=dave_version,
-                    )
-                    return self._drop_dave_warmup_packet(packet, reason="session_is_none")
-            else:
-                if not has_dave or MediaType is None:
-                    diag.record_dave_drop(
-                        guild_id,
-                        member.id,
-                        "missing_dave",
-                        session_is_none=False,
-                        ready=bool(getattr(session, "ready", False)),
-                        protocol_version=dave_version,
-                    )
-                    return self._drop_packet(packet, warn_dave=True)
+        if session is not None and not is_silence and payload and bytes(payload) != b"\xf8\xff\xfe":
+            if not has_dave or MediaType is None:
+                diag.record_dave_drop(
+                    guild_id,
+                    member.id,
+                    "missing_dave",
+                    session_is_none=False,
+                    ready=bool(getattr(session, "ready", False)),
+                    protocol_version=dave_version,
+                )
+                return self._drop_packet(packet, warn_dave=True)
 
-                can_passthrough = getattr(session, "can_passthrough", None)
+            can_passthrough = getattr(session, "can_passthrough", None)
+            try:
+                passthrough = callable(can_passthrough) and bool(
+                    can_passthrough(member.id)
+                )
+            except Exception:
+                passthrough = False
+
+            is_ready = bool(getattr(session, "ready", False))
+            decrypt = getattr(session, "decrypt", None)
+
+            if is_ready and callable(decrypt):
                 try:
-                    passthrough = callable(can_passthrough) and bool(
-                        can_passthrough(member.id)
+                    packet.decrypted_data = decrypt(
+                        member.id,
+                        MediaType.audio,
+                        bytes(payload),
                     )
-                except Exception:
-                    passthrough = False
-
-                is_ready = bool(getattr(session, "ready", False))
-                decrypt = getattr(session, "decrypt", None)
-
-                if is_ready and callable(decrypt):
-                    try:
-                        packet.decrypted_data = decrypt(
-                            member.id,
-                            MediaType.audio,
-                            bytes(payload),
-                        )
-                        self._has_decrypted_packet = True
-                        self._dave_drop_warned = False
-                        self._dave_wait_started_at = None
-                        if self._logged_drop_reason != "decrypt_failed":
-                            self._logged_drop_reason = None
-                        diag.record_dave_decrypt(
-                            guild_id,
-                            member.id,
-                            len(packet.decrypted_data),
-                            passthrough=False,
-                        )
-                    except Exception:
-                        if not passthrough:
-                            diag.record_dave_drop(
-                                guild_id,
-                                member.id,
-                                "decrypt_failed",
-                                session_is_none=False,
-                                ready=is_ready,
-                                protocol_version=dave_version,
-                            )
-                            return self._drop_dave_warmup_packet(
-                                packet,
-                                reason="decrypt_failed",
-                                session_ready=is_ready,
-                            )
-                        diag.record_dave_decrypt(
-                            guild_id,
-                            member.id,
-                            len(payload),
-                            passthrough=True,
-                        )
-                elif passthrough:
                     self._has_decrypted_packet = True
                     self._dave_drop_warned = False
                     self._dave_wait_started_at = None
@@ -631,23 +586,56 @@ class DavePacketDecoder(PacketDecoder):
                     diag.record_dave_decrypt(
                         guild_id,
                         member.id,
+                        len(packet.decrypted_data),
+                        passthrough=False,
+                    )
+                except Exception:
+                    if not passthrough:
+                        diag.record_dave_drop(
+                            guild_id,
+                            member.id,
+                            "decrypt_failed",
+                            session_is_none=False,
+                            ready=is_ready,
+                            protocol_version=dave_version,
+                        )
+                        return self._drop_dave_warmup_packet(
+                            packet,
+                            reason="decrypt_failed",
+                            session_ready=is_ready,
+                        )
+                    diag.record_dave_decrypt(
+                        guild_id,
+                        member.id,
                         len(payload),
                         passthrough=True,
                     )
-                else:
-                    diag.record_dave_drop(
-                        guild_id,
-                        member.id,
-                        "session_not_ready",
-                        session_is_none=False,
-                        ready=is_ready,
-                        protocol_version=dave_version,
-                    )
-                    return self._drop_dave_warmup_packet(
-                        packet,
-                        reason="session_not_ready",
-                        session_ready=is_ready,
-                    )
+            elif passthrough:
+                self._has_decrypted_packet = True
+                self._dave_drop_warned = False
+                self._dave_wait_started_at = None
+                if self._logged_drop_reason != "decrypt_failed":
+                    self._logged_drop_reason = None
+                diag.record_dave_decrypt(
+                    guild_id,
+                    member.id,
+                    len(payload),
+                    passthrough=True,
+                )
+            else:
+                diag.record_dave_drop(
+                    guild_id,
+                    member.id,
+                    "session_not_ready",
+                    session_is_none=False,
+                    ready=is_ready,
+                    protocol_version=dave_version,
+                )
+                return self._drop_dave_warmup_packet(
+                    packet,
+                    reason="session_not_ready",
+                    session_ready=is_ready,
+                )
 
         if not self.sink.wants_opus():
             packet, pcm = self._decode_packet(packet)

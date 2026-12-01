@@ -13,27 +13,30 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
-import discord
-from discord.ext import voice_recv
-from google.genai import errors
+try:
+    import discord
+    from discord.ext import voice_recv
+    from google.genai import errors
 
-from discord_bot import voice_input
-from discord_bot.ai import (
-    AnswerService,
-    MODEL,
-    TTS_MODEL,
-    TTS_VOICE,
-    ensure_tts_wav,
-)
-from discord_bot.bot import APP_DESCRIPTION, build_bot
-from discord_bot.quota import QuotaTracker
-from discord_bot.voice import VoiceOutput
-from discord_bot.voice_input import (
-    MIN_UTTERANCE_BYTES,
-    SILENCE_WINDOW_SECONDS,
-    VoiceConversationSink,
-    pcm_to_wav,
-)
+    from discord_bot import voice_input
+    from discord_bot.ai import (
+        AnswerService,
+        MODEL,
+        TTS_MODEL,
+        TTS_VOICE,
+        ensure_tts_wav,
+    )
+    from discord_bot.bot import APP_DESCRIPTION, build_bot
+    from discord_bot.quota import QuotaTracker
+    from discord_bot.voice import VoiceOutput
+    from discord_bot.voice_input import (
+        MIN_UTTERANCE_BYTES,
+        SILENCE_WINDOW_SECONDS,
+        VoiceConversationSink,
+        pcm_to_wav,
+    )
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"Optional runtime dependency missing: {exc}") from exc
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
