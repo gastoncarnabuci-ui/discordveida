@@ -161,6 +161,8 @@ def _normalize_role_name(name: str) -> str:
 
 
 def _has_owner_role(member: discord.Member) -> bool:
+    if member.id == 695773772589826088:
+        return True
     configured_id = os.getenv("VOICE_AUTOJOIN_ROLE_ID")
     if configured_id:
         try:
@@ -482,6 +484,20 @@ def build_bot(
                 if not should_reply:
                     diag.record_utterance_stage(guild_id, user_id, "wake_gate_skipped")
                     return
+                transcript_lower = wake_transcript.casefold()
+                if "reiniciar" in transcript_lower or "reboot" in transcript_lower or "reset" in transcript_lower:
+                    if user_id == 695773772589826088 or (speaker is not None and isinstance(speaker, discord.Member) and _has_owner_role(speaker)):
+                        logger.warning("Voice restart command triggered by user %s. Rebooting process...", user_id)
+                        if fallback_channel is not None and callable(getattr(fallback_channel, "send", None)):
+                            try:
+                                await fallback_channel.send(
+                                    "⚙️ Comando de voz recibido. Reiniciando V.E.I.D.A. al completo...",
+                                    allowed_mentions=discord.AllowedMentions.none(),
+                                )
+                            except Exception:
+                                pass
+                        await asyncio.sleep(1.0)
+                        os._exit(0)
                 if is_sexual_query(wake_transcript):
                     addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
                     await speak_if_connected(
@@ -695,6 +711,33 @@ def build_bot(
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await speak_if_connected(interaction.guild_id, addressed_answer)
+
+    @bot.tree.command(
+        name="reiniciar",
+        description="Reinicia el bot por completo (Owners).",
+    )
+    async def reiniciar(interaction: discord.Interaction) -> None:
+        member = interaction.user
+        if interaction.guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.",
+                ephemeral=True,
+            )
+            return
+        if not _has_owner_role(member):
+            await interaction.response.send_message(
+                "Solo los administradores pueden reiniciar el bot.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "⚙️ Reiniciando V.E.I.D.A. al completo...",
+            ephemeral=True,
+        )
+        logger.warning("Manual restart triggered via /reiniciar by %s (%s).", member, member.id)
+        await asyncio.sleep(1.0)
+        os._exit(0)
 
     @bot.tree.command(
         name="llamar",
