@@ -52,9 +52,12 @@ class DecisionRouter:
         if self._explicit_api_key is not None:
             cleaned = self._explicit_api_key.strip()
             return cleaned or None
-        # Aislamiento estricto: usa proyecto separado en GEMINI_REACTIONS_API_KEY
-        key = os.getenv("GEMINI_REACTIONS_API_KEY", "").strip()
-        return key or None
+        # Aislamiento estricto: usa proyecto separado (GEMINI_DECISIONS_API_KEY o GEMINI_REACTIONS_API_KEY)
+        for env_name in ("GEMINI_DECISIONS_API_KEY", "GEMINI_REACTIONS_API_KEY"):
+            key = os.getenv(env_name, "").strip()
+            if key:
+                return key
+        return None
 
     def is_enabled(self) -> bool:
         if self._explicit_enabled is not None:

@@ -73,9 +73,22 @@ async function readInsultsLog() {
 }
 
 function getEnvStatus() {
+  const hasBackupKeys = Boolean(
+    process.env.GEMINI_BACKUP_API_KEYS ||
+      process.env.GEMINI_API_KEYS ||
+      process.env.GEMINI_API_KEY_2 ||
+      process.env.GEMINI_API_KEY_3,
+  );
   return [
     ["DISCORD_BOT_TOKEN", Boolean(process.env.DISCORD_BOT_TOKEN)],
     ["GEMINI_API_KEY", Boolean(process.env.GEMINI_API_KEY)],
+    ["GEMINI_BACKUP_API_KEYS / GEMINI_API_KEY_2..10", hasBackupKeys],
+    ["GEMINI_TTS_API_KEY", Boolean(process.env.GEMINI_TTS_API_KEY)],
+    ["GEMINI_LIVE_API_KEY", Boolean(process.env.GEMINI_LIVE_API_KEY)],
+    ["GEMINI_TOOLS_API_KEY", Boolean(process.env.GEMINI_TOOLS_API_KEY)],
+    ["GEMINI_TRANSCRIBE_API_KEY", Boolean(process.env.GEMINI_TRANSCRIBE_API_KEY)],
+    ["GEMINI_EMBEDDING_API_KEY", Boolean(process.env.GEMINI_EMBEDDING_API_KEY)],
+    ["GEMINI_DECISIONS_API_KEY", Boolean(process.env.GEMINI_DECISIONS_API_KEY)],
     ["GEMINI_REACTIONS_API_KEY", Boolean(process.env.GEMINI_REACTIONS_API_KEY)],
   ];
 }

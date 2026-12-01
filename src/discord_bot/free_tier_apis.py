@@ -366,11 +366,65 @@ def _is_api_error(error: Exception) -> bool:
     return errors is not None and isinstance(error, errors.APIError)
 
 
+def _classify_rotatable_error(error: Exception) -> tuple[bool, bool]:
+    """Devuelve (es_rotable, es_clave_invalida) ante 429/cuota o 401/403."""
+    status = str(getattr(error, "code", None) or getattr(error, "status", None) or "").upper()
+    if status in {"401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"}:
+        return True, True
+    if status in {"429", "RESOURCE_EXHAUSTED"}:
+        return True, False
+    msg = str(error).casefold()
+    if "api key not valid" in msg or "permission_denied" in msg or "unauthenticated" in msg:
+        return True, True
+    if "429" in msg or "resource_exhausted" in msg or "quota" in msg:
+        return True, False
+    return False, False
+
+
 class FreeTierGeminiApis:
     """Funciones adicionales de Gemini API diseñadas para la capa gratuita de AI Studio."""
 
     def __init__(self, answer_service: AnswerService) -> None:
         self._ai = answer_service
+
+    async def _run_live_turn(
+        self,
+        *,
+        scope: str,
+        model: str,
+        config: dict[str, Any],
+        runner: Any,
+    ) -> tuple[str, bytes]:
+        if self._ai._client is not None:
+            async with self._ai._client.aio.live.connect(model=model, config=config) as session:
+                return await runner(session)
+
+        candidate_keys = self._ai._key_pool.candidate_keys(scope)
+        if not candidate_keys:
+            raise RuntimeError("Falta el secreto GEMINI_API_KEY.")
+
+        last_error: Exception | None = None
+        for idx, api_key in enumerate(candidate_keys):
+            client = self._ai._get_client_for_key(api_key)
+            try:
+                async with client.aio.live.connect(model=model, config=config) as session:
+                    return await runner(session)
+            except Exception as error:
+                last_error = error
+                rotatable, is_invalid = _classify_rotatable_error(error)
+                if rotatable:
+                    if is_invalid:
+                        self._ai._key_pool.mark_invalid(api_key)
+                    else:
+                        self._ai._key_pool.mark_rate_limited(api_key, error_text=str(error))
+                    if idx + 1 < len(candidate_keys):
+                        logger.info("Retrying %s live session with next backup API key.", scope)
+                        continue
+                raise
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("No se pudo iniciar la sesión Live.")
 
     async def _send_live_text(self, session: Any, prompt: str) -> None:
         send_client_content = getattr(session, "send_client_content", None)
@@ -455,11 +509,17 @@ class FreeTierGeminiApis:
             "system_instruction": SYSTEM_PROMPT + "\nResponde de forma breve y directa (máximo 3 frases) para voz en vivo.",
         }
 
+        async def _live_runner(session: Any) -> tuple[str, bytes]:
+            await self._send_live_text(session, cleaned)
+            return await self._collect_live_turn(session, timeout_s=timeout_s)
+
         try:
-            client = self._ai._get_client()
-            async with client.aio.live.connect(model=LIVE_MODEL, config=live_config) as session:
-                await self._send_live_text(session, cleaned)
-                transcript, wav_bytes = await self._collect_live_turn(session, timeout_s=timeout_s)
+            transcript, wav_bytes = await self._run_live_turn(
+                scope="live",
+                model=LIVE_MODEL,
+                config=live_config,
+                runner=_live_runner,
+            )
         except Exception as error:
             self._ai._quota.release_text()
             if _is_api_error(error):
@@ -515,25 +575,25 @@ class FreeTierGeminiApis:
                         "echo_target_language": False,
                     },
                 }
+                async def _translate_audio_runner(session: Any) -> tuple[str, bytes]:
+                    await session.send_realtime_input(
+                        audio={"data": pcm_16k, "mime_type": "audio/pcm;rate=16000"}
+                    )
+                    send_rt = getattr(session, "send_realtime_input", None)
+                    if callable(send_rt):
+                        try:
+                            await send_rt(audio_stream_end=True)
+                        except TypeError:
+                            pass
+                    return await self._collect_live_turn(session, timeout_s=timeout_s)
+
                 try:
-                    client = self._ai._get_client()
-                    async with client.aio.live.connect(
+                    transcript, wav_bytes = await self._run_live_turn(
+                        scope="live",
                         model=LIVE_TRANSLATE_MODEL,
                         config=translate_config,
-                    ) as session:
-                        await session.send_realtime_input(
-                            audio={"data": pcm_16k, "mime_type": "audio/pcm;rate=16000"}
-                        )
-                        send_rt = getattr(session, "send_realtime_input", None)
-                        if callable(send_rt):
-                            try:
-                                await send_rt(audio_stream_end=True)
-                            except TypeError:
-                                pass
-                        transcript, wav_bytes = await self._collect_live_turn(
-                            session,
-                            timeout_s=timeout_s,
-                        )
+                        runner=_translate_audio_runner,
+                    )
                     if transcript or wav_bytes:
                         return (
                             transcript or f"Audio traducido al idioma `{lang_code}`.",
@@ -552,6 +612,7 @@ class FreeTierGeminiApis:
             if types is not None:
                 try:
                     response = await self._ai._generate_content_with_retry(
+                        _scope="live",
                         model=self._ai.model,
                         contents=[
                             types.Content(
@@ -595,11 +656,17 @@ class FreeTierGeminiApis:
                 "el texto del usuario y léelo en voz alta sin comentarios adicionales."
             ),
         }
+        async def _translate_text_runner(session: Any) -> tuple[str, bytes]:
+            await self._send_live_text(session, clean_text)
+            return await self._collect_live_turn(session, timeout_s=timeout_s)
+
         try:
-            client = self._ai._get_client()
-            async with client.aio.live.connect(model=LIVE_MODEL, config=live_config) as session:
-                await self._send_live_text(session, clean_text)
-                transcript, wav_bytes = await self._collect_live_turn(session, timeout_s=timeout_s)
+            transcript, wav_bytes = await self._run_live_turn(
+                scope="live",
+                model=LIVE_MODEL,
+                config=live_config,
+                runner=_translate_text_runner,
+            )
             if transcript or wav_bytes:
                 return transcript or f"Traducción ({lang_code}) lista en audio.", wav_bytes, True
         except Exception as live_err:
@@ -609,6 +676,7 @@ class FreeTierGeminiApis:
         if types is not None:
             try:
                 response = await self._ai._generate_content_with_retry(
+                    _scope="live",
                     model=self._ai.model,
                     contents=f"Traduce con precisión al idioma '{lang_code}' (solo la traducción):\n{clean_text}",
                     config=types.GenerateContentConfig(max_output_tokens=600),
@@ -646,6 +714,7 @@ class FreeTierGeminiApis:
 
         try:
             response = await self._ai._generate_content_with_retry(
+                _scope="tools",
                 model=active_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -742,6 +811,7 @@ class FreeTierGeminiApis:
         try:
             try:
                 response = await self._ai._generate_content_with_retry(
+                    _scope="tools",
                     model=THINKING_MODEL,
                     contents=prompt_text,
                     config=types.GenerateContentConfig(
@@ -755,6 +825,7 @@ class FreeTierGeminiApis:
                     sc = str(getattr(think_err, "code", None) or getattr(think_err, "status", None)).upper()
                     if sc in {"400", "INVALID_ARGUMENT"}:
                         response = await self._ai._generate_content_with_retry(
+                            _scope="tools",
                             model=THINKING_MODEL,
                             contents=prompt_text,
                             config=types.GenerateContentConfig(
@@ -795,6 +866,7 @@ class FreeTierGeminiApis:
 
         try:
             response = await self._ai._generate_content_with_retry(
+                _scope="transcribe",
                 model=TRANSCRIBE_MODEL,
                 contents=[
                     types.Content(
@@ -923,6 +995,7 @@ class FreeTierGeminiApis:
         }
         try:
             tts_resp = await self._ai._generate_content_with_retry(
+                _scope="tts",
                 model=MULTI_SPEAKER_TTS_MODEL,
                 contents=[{"role": "user", "parts": parts_payload}],
                 config=tts_config,
@@ -970,5 +1043,5 @@ class FreeTierGeminiApis:
             metadata={"guild_id": str(guild_id or "")},
         )
         if not stored:
-            return False, "No pude guardar la FAQ en el caché semántico (revisa `GEMINI_API_KEY` o longitud mínima)."
+            return False, "No pude guardar la FAQ en el caché semántico (revisa `GEMINI_EMBEDDING_API_KEY` / `GEMINI_API_KEY` o longitud mínima)."
         return True, f"Guardado en memoria semántica (`gemini-embedding-2`): **{q[:80]}**."

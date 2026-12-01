@@ -18,6 +18,7 @@ from google import genai
 from google.genai import errors, types
 
 from .canned_responses import TtsAudioCache, match_simple_response, get_random_holding_phrase
+from .api_keys import KeyPool
 from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 from .semantic_cache import SemanticCache
@@ -135,9 +136,12 @@ class AnswerService:
         tts_model: str | None = None,
         fallback_tts_model: str | None = None,
         tts_voice: str | None = None,
+        key_pool: KeyPool | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._client: genai.Client | None = None
+        self._clients_by_key: dict[str, genai.Client] = {}
+        self._key_pool = key_pool or KeyPool()
         self._histories: dict[tuple[int, int], Deque[dict[str, str]]] = {}
         self._last_request: dict[int, float] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
@@ -177,20 +181,31 @@ class AnswerService:
             )
         return SYSTEM_PROMPT
 
-    def _get_client(self) -> genai.Client:
-        if self._client is None:
-            api_key = os.getenv("GEMINI_API_KEY")
-            if not api_key:
-                raise RuntimeError("Falta el secreto GEMINI_API_KEY.")
-            self._client = genai.Client(
+    def _get_client_for_key(self, api_key: str) -> genai.Client:
+        cached = self._clients_by_key.get(api_key)
+        if cached is None:
+            cached = genai.Client(
                 api_key=api_key,
                 http_options={"api_version": "v1beta"},
             )
-        return self._client
+            self._clients_by_key[api_key] = cached
+        return cached
+
+    def _get_client(self, *, scope: str = "text") -> genai.Client:
+        if self._client is not None:
+            return self._client
+        api_key = self._key_pool.active_key(scope)
+        if not api_key:
+            raise RuntimeError("Falta el secreto GEMINI_API_KEY.")
+        return self._get_client_for_key(api_key)
+
+    def get_client(self, scope: str = "text") -> genai.Client:
+        """Devuelve el cliente Gemini activo para un scope/módulo."""
+        return self._get_client(scope=scope)
 
     def get_transcribe_fn(self) -> Callable[..., Awaitable[Any]]:
         """Devuelve `aio.models.generate_content` para pre-transcripción de voz."""
-        return self._get_client().aio.models.generate_content
+        return self._get_client(scope="transcribe").aio.models.generate_content
 
     def _fallback_for_model(self, requested_model: object) -> str:
         if requested_model == self.model:
@@ -199,7 +214,7 @@ class AnswerService:
             return self.fallback_tts_model
         return ""
 
-    async def _generate_content_with_retry(self, **kwargs: Any) -> Any:
+    async def _generate_with_single_client(self, client: genai.Client, **kwargs: Any) -> Any:
         transient_statuses = {
             "500",
             "502",
@@ -213,7 +228,7 @@ class AnswerService:
         last_status: object = None
         for attempt in range(3):
             try:
-                return await self._get_client().aio.models.generate_content(**kwargs)
+                return await client.aio.models.generate_content(**kwargs)
             except errors.APIError as error:
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
                 last_error = error
@@ -240,7 +255,38 @@ class AnswerService:
             )
             fallback_kwargs = dict(kwargs)
             fallback_kwargs["model"] = fallback_model
-            return await self._get_client().aio.models.generate_content(**fallback_kwargs)
+            return await client.aio.models.generate_content(**fallback_kwargs)
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Gemini request retries were exhausted.")
+
+    async def _generate_content_with_retry(self, *, _scope: str = "text", **kwargs: Any) -> Any:
+        if self._client is not None:
+            return await self._generate_with_single_client(self._client, **kwargs)
+
+        candidate_keys = self._key_pool.candidate_keys(_scope)
+        if not candidate_keys:
+            raise RuntimeError("Falta el secreto GEMINI_API_KEY.")
+
+        rotatable_statuses = {"429", "RESOURCE_EXHAUSTED", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"}
+        last_error: Exception | None = None
+        for idx, api_key in enumerate(candidate_keys):
+            client = self._get_client_for_key(api_key)
+            try:
+                return await self._generate_with_single_client(client, **kwargs)
+            except errors.APIError as error:
+                last_error = error
+                status_code = str(getattr(error, "code", None) or getattr(error, "status", None) or "").upper()
+                if status_code in rotatable_statuses:
+                    if status_code in {"401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"}:
+                        self._key_pool.mark_invalid(api_key)
+                    else:
+                        self._key_pool.mark_rate_limited(api_key, error_text=str(error))
+                    if idx + 1 < len(candidate_keys):
+                        logger.info("Retrying %s request with next backup API key.", _scope)
+                        continue
+                raise
 
         if last_error is not None:
             raise last_error
@@ -587,6 +633,7 @@ class AnswerService:
         await self._quota.wait_and_reserve_tts(sleep_fn=self._sleep_fn)
         try:
             response = await self._generate_content_with_retry(
+                _scope="tts",
                 model=self.tts_model,
                 contents=[
                     {
@@ -686,3 +733,9 @@ class AnswerService:
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aio.aclose()
+        for client in self._clients_by_key.values():
+            try:
+                await client.aio.aclose()
+            except Exception:
+                pass
+        self._clients_by_key.clear()

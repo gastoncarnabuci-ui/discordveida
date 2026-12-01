@@ -87,6 +87,7 @@ def resolve_embedding_api_key(explicit_api_key: str | None = None) -> str | None
         cleaned = explicit_api_key.strip()
         return cleaned or None
     for env_name in (
+        "GEMINI_EMBEDDING_API_KEY",
         "GEMINI_EMBEDDINGS_API_KEY",
         "GEMINI_REACTIONS_API_KEY",
         "GOOGLE_REACTIONS_API_KEY",

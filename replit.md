@@ -6,7 +6,9 @@ Bot de Discord en Python que responde en español con humor seco y sarcástico. 
 
 - `uv run --locked python -m discord_bot` — corre el bot (es lo que arranca el workflow "Discord Bot")
 - Secrets requeridos: `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`
-- Opcionales: `VOICE_AUTOJOIN_ROLE_NAME`, `VOICE_AUTOJOIN_ROLE_ID`, `VOICE_ANNOUNCEMENT_CHANNEL_ID`
+- Secrets opcionales de respaldo y rotación automática (ante 429 / cuota): `GEMINI_BACKUP_API_KEYS` (separadas por coma) o `GEMINI_API_KEY_2` .. `GEMINI_API_KEY_10`, `GEMINI_KEY_COOLDOWN_SECONDS` (default 65)
+- Secrets opcionales dedicados por función (proyectos gratis separados en AI Studio): `GEMINI_LIVE_API_KEY` (`/live`, `/traducirvoz`), `GEMINI_TOOLS_API_KEY` (`/buscar`, `/analizarurl`, `/mapa`, `/pensar`), `GEMINI_TTS_API_KEY` (`/dueto`, voz TTS), `GEMINI_TRANSCRIBE_API_KEY` (`/transcribir`, `/escuchar`), `GEMINI_EMBEDDING_API_KEY` (`/recordar`, caché semántica), `GEMINI_DECISIONS_API_KEY`, `GEMINI_REACTIONS_API_KEY`
+- Opcionales de voz: `VOICE_AUTOJOIN_ROLE_NAME`, `VOICE_AUTOJOIN_ROLE_ID`, `VOICE_ANNOUNCEMENT_CHANNEL_ID`
 - No apretar Run más de una vez, y detener el workflow desde Replit antes de volver a probar. Cerrar la pestaña no garantiza que se apague.
 - Verificar AI Studio antes de probar: si RPD está al tope, cualquier prueba da 429.
 - Parte Node (no la usa el bot): `pnpm --filter @workspace/api-server run dev` (puerto 8080), `pnpm run typecheck`, `pnpm run build`, `pnpm --filter @workspace/db run push` (solo dev).

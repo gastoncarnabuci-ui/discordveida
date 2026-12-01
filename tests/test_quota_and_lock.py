@@ -62,7 +62,15 @@ try:
         build_image_parts,
         collect_message_images,
     )
+    from discord_bot import ai as _ai_mod
     from discord_bot.ai import AnswerService
+    from discord_bot.api_keys import (
+        DEFAULT_DAILY_KEY_COOLDOWN_SECONDS,
+        DEFAULT_KEY_COOLDOWN_SECONDS,
+        KeyPool,
+        collect_backup_keys,
+        resolve_scope_keys,
+    )
     from discord_bot.free_tier_apis import (
         LIVE_MODEL,
         LIVE_TRANSLATE_MODEL,
@@ -135,6 +143,7 @@ except ModuleNotFoundError:
     _wake_mod = _load_module("discord_bot.voice_wake_detector", SRC_DIR / "discord_bot" / "voice_wake_detector.py")
     _tools_mod = _load_module("discord_bot.gemini_tools", SRC_DIR / "discord_bot" / "gemini_tools.py")
     _images_mod = _load_module("discord_bot.image_attachments", SRC_DIR / "discord_bot" / "image_attachments.py")
+    _keys_mod = _load_module("discord_bot.api_keys", SRC_DIR / "discord_bot" / "api_keys.py")
     _ai_mod = _load_module("discord_bot.ai", SRC_DIR / "discord_bot" / "ai.py")
     _free_mod = _load_module("discord_bot.free_tier_apis", SRC_DIR / "discord_bot" / "free_tier_apis.py")
 
@@ -163,6 +172,11 @@ except ModuleNotFoundError:
     MAX_ATTACHMENT_BYTES = _images_mod.MAX_ATTACHMENT_BYTES
     build_image_parts = _images_mod.build_image_parts
     collect_message_images = _images_mod.collect_message_images
+    DEFAULT_DAILY_KEY_COOLDOWN_SECONDS = _keys_mod.DEFAULT_DAILY_KEY_COOLDOWN_SECONDS
+    DEFAULT_KEY_COOLDOWN_SECONDS = _keys_mod.DEFAULT_KEY_COOLDOWN_SECONDS
+    KeyPool = _keys_mod.KeyPool
+    collect_backup_keys = _keys_mod.collect_backup_keys
+    resolve_scope_keys = _keys_mod.resolve_scope_keys
     AnswerService = _ai_mod.AnswerService
     LIVE_MODEL = _free_mod.LIVE_MODEL
     LIVE_TRANSLATE_MODEL = _free_mod.LIVE_TRANSLATE_MODEL
@@ -913,6 +927,148 @@ class QuotaAndLockTests(unittest.TestCase):
             snap = tracker.snapshot()
             self.assertEqual(snap["text"], 8)
             self.assertEqual(snap["tts"], 1)
+
+    def test_api_key_pool_scope_priority_and_backup_rotation(self) -> None:
+        env = {
+            "GEMINI_API_KEY": "main-key",
+            "GEMINI_LIVE_API_KEY": "live-key",
+            "GEMINI_TOOLS_API_KEY": "tools-key",
+            "GEMINI_TTS_API_KEY": "tts-key",
+            "GEMINI_TRANSCRIBE_API_KEY": "transcribe-key",
+            "GEMINI_EMBEDDING_API_KEY": "embed-key",
+            "GEMINI_REACTIONS_API_KEY": "reactions-key",
+            "GEMINI_BACKUP_API_KEYS": "backup-a, main-key, backup-b",
+            "GEMINI_API_KEY_2": "backup-2",
+            "GEMINI_API_KEY_3": "backup-b",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                collect_backup_keys(),
+                ["backup-a", "main-key", "backup-b", "backup-2"],
+            )
+            self.assertEqual(
+                resolve_scope_keys("live"),
+                ["live-key", "main-key", "backup-a", "backup-b", "backup-2"],
+            )
+            self.assertEqual(
+                resolve_scope_keys("tools"),
+                ["tools-key", "main-key", "backup-a", "backup-b", "backup-2"],
+            )
+            self.assertEqual(resolve_scope_keys("reactions"), ["reactions-key"])
+
+            now = 100.0
+            pool = KeyPool(monotonic_fn=lambda: now)
+            self.assertEqual(pool.active_key("live"), "live-key")
+
+            # 429 por minuto -> cooldown corto y rotación inmediata a main-key
+            rpm_dur = pool.mark_rate_limited("live-key", error_text="429 Too Many Requests")
+            self.assertEqual(rpm_dur, DEFAULT_KEY_COOLDOWN_SECONDS)
+            self.assertEqual(pool.active_key("live"), "main-key")
+
+            # RPD / cuota diaria -> cooldown largo (1 hora) y rotación a backup-a
+            daily_dur = pool.mark_rate_limited("main-key", error_text="You exceeded your current quota per day")
+            self.assertEqual(daily_dur, DEFAULT_DAILY_KEY_COOLDOWN_SECONDS)
+            self.assertEqual(pool.active_key("live"), "backup-a")
+
+            # Pasan 70s -> vence el cooldown RPM de live-key pero main-key sigue en cooldown diario
+            now += 70.0
+            self.assertEqual(pool.active_key("live"), "live-key")
+            self.assertNotIn("main-key", pool.candidate_keys("live")[:2])
+
+    def test_answer_service_and_free_tier_apis_rotate_keys_on_429(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        class _FakeQuotaApiError(_ai_mod.errors.APIError):
+            def __init__(self, code: int, message: str) -> None:
+                Exception.__init__(self, message)
+                self.code = code
+                self.status = "RESOURCE_EXHAUSTED"
+                self.message = message
+
+        called_keys: list[str] = []
+        live_called_keys: list[str] = []
+
+        class _FakeLiveSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send_client_content(self, **kwargs):
+                return None
+
+            async def receive(self):
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        output_transcription=SimpleNamespace(text="Live con backup OK."),
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x01\x00\x02\x00", mime_type="audio/pcm"), text=None)]
+                        ),
+                        turn_complete=True,
+                    )
+                )
+
+        def client_factory(api_key: str):
+            class _Models:
+                async def generate_content(self, **kwargs):
+                    called_keys.append(api_key)
+                    if api_key == "tools-key-1":
+                        raise _FakeQuotaApiError(429, "429 RESOURCE_EXHAUSTED")
+                    return SimpleNamespace(text="Respondido con clave de respaldo")
+
+            class _Live:
+                def connect(self, *, model: str, config: dict):
+                    live_called_keys.append(api_key)
+                    if api_key == "live-key-1":
+                        raise RuntimeError("429 RESOURCE_EXHAUSTED: quota")
+                    return _FakeLiveSession()
+
+            return SimpleNamespace(aio=SimpleNamespace(models=_Models(), live=_Live()))
+
+        env = {
+            "GEMINI_API_KEY": "main-backup-key",
+            "GEMINI_TOOLS_API_KEY": "tools-key-1",
+            "GEMINI_LIVE_API_KEY": "live-key-1",
+            "GEMINI_API_KEY_2": "extra-backup-key",
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(os.environ, env, clear=True):
+            tracker = QuotaTracker(
+                quota_file=Path(tmp_dir) / "quota.json",
+                text_limit=20,
+                tts_limit=10,
+                text_rpm_limit=20,
+                tts_rpm_limit=20,
+                text_interval_seconds=0.0,
+                tts_interval_seconds=0.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+            )
+
+            async def no_sleep(_s: float) -> None:
+                return None
+
+            pool = KeyPool()
+            service = AnswerService(quota_tracker=tracker, key_pool=pool, sleep_fn=no_sleep)
+            with patch.object(service, "_get_client_for_key", side_effect=client_factory):
+                # 1. _generate_content_with_retry rota de tools-key-1 (429) a main-backup-key
+                resp = asyncio.run(
+                    service._generate_content_with_retry(
+                        _scope="tools",
+                        model=service.model,
+                        contents="hola",
+                    )
+                )
+                self.assertEqual(resp.text, "Respondido con clave de respaldo")
+                self.assertEqual(called_keys, ["tools-key-1", "main-backup-key"])
+
+                # 2. FreeTierGeminiApis.live_voice_chat rota de live-key-1 (429) a main-backup-key
+                apis = FreeTierGeminiApis(service)
+                live_txt, live_wav, live_ok = asyncio.run(apis.live_voice_chat("Probando backup"))
+                self.assertTrue(live_ok)
+                self.assertIn("backup OK", live_txt)
+                self.assertEqual(live_wav[:4], b"RIFF")
+                self.assertEqual(live_called_keys, ["live-key-1", "main-backup-key"])
 
 
 if __name__ == "__main__":
