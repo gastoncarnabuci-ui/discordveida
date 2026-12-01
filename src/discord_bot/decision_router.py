@@ -17,6 +17,17 @@ DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions
 DEFAULT_ROUTER_RPM_LIMIT = 15
 
 
+_INTENT_ALIASES: dict[str, str] = {
+    "insulto": "insult",
+    "insult": "insult",
+    "sexual": "sexual",
+    "pregunta_real": "question",
+    "question": "question",
+    "charla_trivial": "trivial",
+    "trivial": "trivial",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionResult:
     category: str
@@ -26,6 +37,15 @@ class DecisionResult:
     should_answer: bool
     fallback_used: bool = False
     reason: str = ""
+
+    @property
+    def intent(self) -> str:
+        """Normalized intent label: insult, sexual, question, or trivial."""
+        if self.is_sexual:
+            return "sexual"
+        if self.is_insult:
+            return "insult"
+        return _INTENT_ALIASES.get(self.category, "question")
 
 
 class DecisionRouter:
@@ -187,3 +207,21 @@ class DecisionRouter:
             should_answer=should_answer,
             fallback_used=False,
         )
+
+
+async def classify_message(
+    text: str,
+    *,
+    router: DecisionRouter | None = None,
+    api_key: str | None = None,
+    rpm_limit: int = DEFAULT_ROUTER_RPM_LIMIT,
+    request_fn: RequestFn | None = None,
+) -> DecisionResult:
+    """Gatekeeper helper to classify incoming messages with gemini-decision-1."""
+    active_router = router or DecisionRouter(
+        api_key=api_key,
+        rpm_limit=rpm_limit,
+        request_fn=request_fn,
+    )
+    return await active_router.evaluate(text)
+

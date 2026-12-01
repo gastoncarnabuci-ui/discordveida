@@ -24,6 +24,7 @@ from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 from .semantic_cache import SemanticCache
 from .gemini_tools import build_generate_config, should_enable_google_search
 from .image_attachments import build_image_parts
+from .openrouter_backup import ask_openrouter_backup
 
 logger = logging.getLogger(__name__)
 
@@ -373,13 +374,31 @@ class AnswerService:
             try:
                 await self._quota.wait_and_reserve_text(sleep_fn=self._sleep_fn)
             except DailyQuotaExceeded as error:
-                logger.warning("Gemini text daily quota reached (%s/%s).", error.used, error.limit)
+                logger.warning("Gemini text daily quota reached (%s/%s). Trying OpenRouter backup.", error.used, error.limit)
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return (
                     f"Se alcanzó el límite diario de texto de Gemini ({error.used}/{error.limit}). "
                     "Se reinicia a la medianoche de America/Los_Angeles."
                 )
             except GlobalRateLimitExceeded as error:
-                logger.warning("Gemini global RPM limit reached (%s/min).", error.limit)
+                logger.warning("Gemini global RPM limit reached (%s/min). Trying OpenRouter backup.", error.limit)
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return (
                     f"Se alcanzó el límite global de solicitudes por minuto ({error.limit}/min). "
                     "Espera un momento e inténtalo de nuevo."
@@ -420,26 +439,62 @@ class AnswerService:
                 self._quota.release_text()
                 status_code = getattr(error, "code", None) or getattr(error, "status", None)
                 logger.warning(
-                    "Gemini API request failed (status=%s): %s",
+                    "Gemini API request failed (status=%s): %s. Trying OpenRouter backup.",
                     status_code or "unknown",
                     error,
                 )
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return gemini_error_reply(status_code, model_name=self.model)
             except TimeoutError:
                 self._quota.release_text()
-                logger.warning("Gemini API request timed out.")
+                logger.warning("Gemini API request timed out. Trying OpenRouter backup.")
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return "Gemini tardó demasiado en responder. Inténtalo otra vez en un momento."
             except RuntimeError as error:
                 self._quota.release_text()
                 logger.error("The Gemini API key is not configured or failed: %s", error)
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
             except Exception as error:
                 self._quota.release_text()
                 logger.exception(
-                    "Gemini request failed (%s): %s",
+                    "Gemini request failed (%s): %s. Trying OpenRouter backup.",
                     type(error).__name__,
                     error,
                 )
+                backup_reply = await ask_openrouter_backup(
+                    prompt=question,
+                    system_instruction=self._system_instruction(reply_number),
+                )
+                if backup_reply:
+                    history.append({"role": "user", "content": question})
+                    history.append({"role": "assistant", "content": backup_reply})
+                    self._reply_counts[user_id] = reply_number
+                    return backup_reply
                 return "No pude obtener una respuesta de Gemini. Inténtalo de nuevo en un momento."
 
             answer = response.text

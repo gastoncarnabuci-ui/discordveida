@@ -41,10 +41,16 @@ try:
     from discord_bot.semantic_cache import (
         SIMILARITY_THRESHOLD,
         SemanticCache,
+        calculate_cosine_similarity,
+        get_embedding,
+        load_cache,
+        lookup_cached_response,
+        save_interaction,
     )
     from discord_bot.decision_router import (
         DECISION_MODEL,
         DecisionRouter,
+        classify_message,
     )
     from discord_bot.voice_wake_detector import (
         TRANSCRIBE_MODEL,
@@ -166,8 +172,14 @@ except ModuleNotFoundError:
     extraer_consulta = _query_mod.extraer_consulta
     SIMILARITY_THRESHOLD = _semantic_mod.SIMILARITY_THRESHOLD
     SemanticCache = _semantic_mod.SemanticCache
+    calculate_cosine_similarity = _semantic_mod.calculate_cosine_similarity
+    get_embedding = _semantic_mod.get_embedding
+    load_cache = _semantic_mod.load_cache
+    lookup_cached_response = _semantic_mod.lookup_cached_response
+    save_interaction = _semantic_mod.save_interaction
     DECISION_MODEL = _decision_mod.DECISION_MODEL
     DecisionRouter = _decision_mod.DecisionRouter
+    classify_message = _decision_mod.classify_message
     TRANSCRIBE_MODEL = _wake_mod.TRANSCRIBE_MODEL
     VoiceWakeGate = _wake_mod.VoiceWakeGate
     compute_wav_rms = _wake_mod.compute_wav_rms
@@ -531,6 +543,41 @@ class QuotaAndLockTests(unittest.TestCase):
             self.assertIsNone(asyncio.run(broken.lookup("¿qué comandos tenés?")))
             self.assertFalse(asyncio.run(broken.store("nueva pregunta larga", "respuesta")))
 
+            # Funciones top-level: get_embedding, calculate_cosine_similarity, save_interaction, load_cache, lookup_cached_response
+            fn_cache_path = Path(tmp_dir) / "fn_cache.json"
+            self.assertEqual(load_cache(fn_cache_path), [])
+            vec = asyncio.run(
+                get_embedding("¿qué comandos tenés?", api_key="test-key", request_fn=mock_request)
+            )
+            self.assertIsNotNone(vec)
+            assert vec is not None
+            self.assertAlmostEqual(calculate_cosine_similarity(vec, vec), 1.0, places=5)
+            self.assertEqual(calculate_cosine_similarity([1.0, 0.0], [0.0, 1.0]), 0.0)
+            self.assertTrue(
+                asyncio.run(
+                    save_interaction(
+                        "¿qué comandos tenés?",
+                        "Usá /preguntar o /ayuda.",
+                        cache_file=fn_cache_path,
+                        api_key="test-key",
+                        request_fn=mock_request,
+                    )
+                )
+            )
+            loaded_entries = load_cache(fn_cache_path)
+            self.assertEqual(len(loaded_entries), 1)
+            self.assertEqual(loaded_entries[0]["answer"], "Usá /preguntar o /ayuda.")
+            hook_hit = asyncio.run(
+                lookup_cached_response(
+                    "decime cómo usarte",
+                    cache_file=fn_cache_path,
+                    threshold=SIMILARITY_THRESHOLD,
+                    api_key="test-key",
+                    request_fn=mock_request,
+                )
+            )
+            self.assertEqual(hook_hit, "Usá /preguntar o /ayuda.")
+
     def test_decision_router_rubrics_isolation_and_fallbacks(self) -> None:
         import asyncio
 
@@ -595,24 +642,34 @@ class QuotaAndLockTests(unittest.TestCase):
 
             res_sex = asyncio.run(router.evaluate("un chiste con doble sentido adulto"))
             self.assertTrue(res_sex.is_sexual)
+            self.assertEqual(res_sex.intent, "sexual")
             self.assertFalse(res_sex.should_answer)
 
             res_insult = asyncio.run(router.evaluate("tenés inteligencia de tostadora"))
             self.assertTrue(res_insult.is_insult)
+            self.assertEqual(res_insult.intent, "insult")
             self.assertFalse(res_insult.is_sexual)
 
             res_trivial = asyncio.run(router.evaluate("jajaja re piola"))
             self.assertEqual(res_trivial.category, "charla_trivial")
+            self.assertEqual(res_trivial.intent, "trivial")
             self.assertFalse(res_trivial.should_answer)
 
             # Límite RPM local (3/min) -> fallback seguro sin lanzar excepción
             res_rpm = asyncio.run(router.evaluate("¿qué es un átomo?"))
             self.assertTrue(res_rpm.fallback_used)
+            self.assertEqual(res_rpm.intent, "question")
             self.assertTrue(res_rpm.should_answer)
 
         self.assertEqual(len(captured_headers), 3)
         self.assertTrue(all(h["x-goog-api-key"] == "reactions-isolated-key" for h in captured_headers))
         self.assertTrue(all(m == DECISION_MODEL for m in captured_models))
+
+        direct_res = asyncio.run(
+            classify_message("¿qué es la fotosíntesis?", api_key="reactions-isolated-key", request_fn=mock_decisions)
+        )
+        self.assertEqual(direct_res.intent, "question")
+        self.assertTrue(direct_res.should_answer)
 
         # HTTP 404 deshabilita router con fallback neutral seguro
         async def not_found_req(url: str, headers: dict, payload: dict):

@@ -27,7 +27,7 @@ from .reactions import (
 
 logger = logging.getLogger(__name__)
 
-SIMILARITY_THRESHOLD = 0.88
+DEFAULT_SIMILARITY_THRESHOLD = 0.88
 DEFAULT_SEMANTIC_CACHE_FILE = "data/semantic_cache.json"
 DEFAULT_MAX_CACHE_ENTRIES = 500
 DEFAULT_MIN_QUESTION_CHARS = 8
@@ -112,6 +112,12 @@ def _parse_threshold(raw_value: str | None, default: float) -> float:
         logger.warning("SEMANTIC_CACHE_THRESHOLD=%.2f out of [0, 1]; using %.2f.", parsed, default)
         return default
     return parsed
+
+
+SIMILARITY_THRESHOLD = _parse_threshold(
+    os.getenv("SEMANTIC_CACHE_THRESHOLD"),
+    DEFAULT_SIMILARITY_THRESHOLD,
+)
 
 
 def _is_valid_vector(vec: Any) -> list[float] | None:
@@ -587,3 +593,145 @@ class SemanticCache:
             if stored:
                 added += 1
         return added
+
+
+def calculate_cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """Calculate cosine similarity in [-1.0, 1.0] between two embedding vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    return _cosine_similarity(list(vec_a), list(vec_b))
+
+
+async def get_embedding(
+    text: str,
+    *,
+    api_key: str | None = None,
+    model: str = EMBEDDING_MODEL,
+    request_fn: RequestFn | None = None,
+) -> list[float] | None:
+    """Fetch a text embedding from Gemini (`gemini-embedding-2`) safely."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+
+    resolved_key = resolve_embedding_api_key(api_key)
+    if not resolved_key:
+        return None
+
+    requester = request_fn or _default_http_post_json
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": resolved_key,
+        "User-Agent": "aistudio-build",
+    }
+    payload: dict[str, Any] = {
+        "model": f"models/{model}",
+        "content": {"parts": [{"text": cleaned}]},
+    }
+    try:
+        status, data = await requester(EMBEDDING_ENDPOINT, headers, payload)
+    except Exception as error:
+        logger.warning("Semantic cache get_embedding failed: %s", type(error).__name__)
+        return None
+
+    if status >= 400:
+        logger.warning("Semantic cache get_embedding rejected (HTTP %s).", status)
+        return None
+
+    emb = data.get("embedding")
+    values = emb.get("values") if isinstance(emb, dict) else None
+    return _is_valid_vector(values)
+
+
+def load_cache(
+    cache_file: str | Path | None = None,
+    *,
+    max_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
+) -> list[dict[str, Any]]:
+    """Load validated cached interaction entries from the local JSON file."""
+    path = Path(
+        cache_file
+        or os.getenv("SEMANTIC_CACHE_FILE", DEFAULT_SEMANTIC_CACHE_FILE).strip()
+        or DEFAULT_SEMANTIC_CACHE_FILE
+    )
+    if not path.exists():
+        return []
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        logger.warning("Could not read semantic cache %s (%s); returning empty list.", path, error)
+        return []
+
+    raw_entries = parsed.get("entries") if isinstance(parsed, dict) else parsed
+    if not isinstance(raw_entries, list):
+        logger.warning("Semantic cache %s has unexpected format; returning empty list.", path)
+        return []
+
+    entries: list[dict[str, Any]] = []
+    for item in raw_entries:
+        entry = SemanticCacheEntry.from_dict(item)
+        if entry is not None:
+            entries.append(entry.to_dict())
+    return entries[-max(1, int(max_entries)) :]
+
+
+async def save_interaction(
+    question: str,
+    answer: str,
+    *,
+    cache_file: str | Path | None = None,
+    embedding: Sequence[float] | None = None,
+    api_key: str | None = None,
+    request_fn: RequestFn | None = None,
+    tags: Iterable[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    overwrite: bool = False,
+) -> bool:
+    """Embed (if needed) and persist a Q&A interaction into the local JSON semantic cache."""
+    resolved_path = Path(
+        cache_file
+        or os.getenv("SEMANTIC_CACHE_FILE", DEFAULT_SEMANTIC_CACHE_FILE).strip()
+        or DEFAULT_SEMANTIC_CACHE_FILE
+    )
+    cache = SemanticCache(
+        cache_file=resolved_path,
+        api_key=api_key,
+        enabled=True,
+        request_fn=request_fn,
+    )
+    vec = list(embedding) if embedding is not None else await get_embedding(
+        question,
+        api_key=api_key,
+        request_fn=request_fn,
+    )
+    if vec is None:
+        return False
+    return await cache.store(
+        question,
+        answer,
+        tags=tags,
+        metadata=metadata,
+        embedding=vec,
+        overwrite=overwrite,
+    )
+
+
+async def lookup_cached_response(
+    question: str,
+    *,
+    cache: SemanticCache | None = None,
+    cache_file: str | Path | None = None,
+    threshold: float = SIMILARITY_THRESHOLD,
+    api_key: str | None = None,
+    request_fn: RequestFn | None = None,
+) -> str | None:
+    """Hook sencillo para consultar la caché semántica antes de invocar al modelo generativo."""
+    active_cache = cache or SemanticCache(
+        cache_file=cache_file,
+        similarity_threshold=threshold,
+        api_key=api_key,
+        request_fn=request_fn,
+    )
+    match = await active_cache.lookup(question, min_similarity=threshold)
+    return match.answer if match is not None else None
+

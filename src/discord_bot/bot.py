@@ -29,6 +29,7 @@ from .decision_router import DecisionRouter
 from .free_tier_commands import register_free_tier_commands
 from .gemini_tools import should_enable_google_search
 from .image_attachments import collect_message_images
+from .semantic_cache import SIMILARITY_THRESHOLD, SemanticCache, lookup_cached_response
 from .voice import VoiceOutput
 from .voice_input import VoiceConversationSink
 from .voice_packet_diag import get_voice_packet_diagnostics
@@ -244,6 +245,7 @@ def build_bot(
     prerecorded_responses: PreRecordedResponseManager | None = None,
     decision_router: DecisionRouter | None = None,
     voice_wake_gate: VoiceWakeGate | None = None,
+    semantic_cache: SemanticCache | None = None,
 ) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
@@ -254,6 +256,21 @@ def build_bot(
     prerecorded_responses = prerecorded_responses or PreRecordedResponseManager()
     decision_router = decision_router or DecisionRouter()
     voice_wake_gate = voice_wake_gate or VoiceWakeGate()
+    active_semantic_cache = semantic_cache or getattr(answer_service, "_semantic_cache", None) or SemanticCache()
+
+    async def _lookup_semantic_cache(question: str) -> str | None:
+        if not active_semantic_cache.is_enabled():
+            return None
+        try:
+            threshold = getattr(active_semantic_cache, "similarity_threshold", SIMILARITY_THRESHOLD)
+            return await lookup_cached_response(
+                question,
+                cache=active_semantic_cache,
+                threshold=threshold,
+            )
+        except Exception as error:
+            logger.debug("Semantic cache pre-generation lookup failed: %s", error)
+            return None
     guild_commands_synced: set[int] = set()
     command_templates: list[app_commands.Command] = []
     voice_sinks: dict[int, VoiceConversationSink] = {}
@@ -609,6 +626,37 @@ def build_bot(
             return
 
         await interaction.response.defer(thinking=True)
+        decision = await decision_router.evaluate(pregunta)
+        if decision.is_sexual:
+            addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.followup.send(
+                format_reply(addressed_answer),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await speak_if_connected(interaction.guild_id, addressed_answer)
+            return
+        if decision.category == "charla_trivial" and not decision.should_answer:
+            addressed_answer = format_user_reply(
+                user_name,
+                "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos.",
+            )
+            await interaction.followup.send(
+                format_reply(addressed_answer),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await speak_if_connected(interaction.guild_id, addressed_answer)
+            return
+
+        cached_answer = await _lookup_semantic_cache(pregunta)
+        if cached_answer is not None:
+            addressed_answer = format_user_reply(user_name, cached_answer)
+            await interaction.followup.send(
+                format_reply(addressed_answer),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await speak_if_connected(interaction.guild_id, addressed_answer)
+            return
+
         channel_id = interaction.channel_id or interaction.user.id
         try:
             answer = await answer_service.answer(
@@ -1237,6 +1285,24 @@ def build_bot(
                     fallback_channel=message.channel,
                 )
             return
+
+        if not image_parts and not use_search:
+            cached_answer = await _lookup_semantic_cache(question)
+            if cached_answer is not None:
+                final_cached = (insult_roast + cached_answer) if insult_roast else cached_answer
+                addressed_answer = format_user_reply(user_name, final_cached)
+                await message.reply(
+                    format_reply(addressed_answer),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                if message.guild is not None:
+                    await speak_if_connected(
+                        message.guild.id,
+                        addressed_answer,
+                        fallback_channel=message.channel,
+                    )
+                return
 
         async with message.channel.typing():
             try:
