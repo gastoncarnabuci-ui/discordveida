@@ -382,4 +382,162 @@ def register_free_tier_commands(
         _, feedback = await apis.save_faq(pregunta, respuesta, guild_id=interaction.guild.id)
         await interaction.followup.send(feedback, ephemeral=True)
 
+    @bot.tree.command(
+        name="dibujar",
+        description="Alternativa gratis a Nano Banana: genera gráficos/ilustraciones PNG con code_execution.",
+    )
+    @app_commands.describe(descripcion="Gráfico, diagrama, fractal o escena geométrica a dibujar")
+    async def dibujar_cmd(interaction: discord.Interaction, descripcion: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(descripcion):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        caption, img_bytes, ext = await apis.draw_image_free(descripcion)
+        addressed = format_user_reply(user_name, caption)
+        files = [discord.File(io.BytesIO(img_bytes), filename=f"veida_dibujo.{ext or 'png'}")] if img_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="musica",
+        description="Alternativa gratis a Lyria: compone acordes, letra y audio WAV sintetizado.",
+    )
+    @app_commands.describe(tema="Estilo musical, ambiente o tema de la canción")
+    async def musica_cmd(interaction: discord.Interaction, tema: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(tema):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        summary, wav_bytes, ok = await apis.compose_music_free(tema)
+        addressed = format_user_reply(user_name, summary)
+        files = [discord.File(io.BytesIO(wav_bytes), filename="veida_musica.wav")] if wav_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if ok and wav_bytes and interaction.guild_id is not None:
+            await voice_output.enqueue(
+                interaction.guild_id,
+                addressed,
+                fallback_channel=interaction.channel,
+                audio_bytes=wav_bytes,
+            )
+
+    @bot.tree.command(
+        name="animar",
+        description="Alternativa gratis a Veo: storyboard en 4 escenas + clip animado GIF.",
+    )
+    @app_commands.describe(escena="Idea o escena para el storyboard animado")
+    async def animar_cmd(interaction: discord.Interaction, escena: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(escena):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        summary, gif_bytes, _ = await apis.animate_storyboard_free(escena)
+        addressed = format_user_reply(user_name, summary)
+        files = [discord.File(io.BytesIO(gif_bytes), filename="veida_clip.gif")] if gif_bytes else []
+        await interaction.followup.send(
+            format_reply(addressed),
+            files=files,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="mundo",
+        description="Alternativa gratis a Genie 4: aventura de mundo interactivo por turnos.",
+    )
+    @app_commands.describe(accion="Tu acción o inicio de aventura (escribe 'reiniciar' para nueva partida)")
+    async def mundo_cmd(interaction: discord.Interaction, accion: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(accion):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        channel_id = interaction.channel_id or interaction.user.id
+        reply = await apis.play_world_turn(
+            channel_id=channel_id,
+            user_id=interaction.user.id,
+            action=accion,
+            user_name=user_name,
+        )
+        addressed = format_user_reply(user_name, reply)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await speak_if_connected(interaction.guild_id, addressed)
+
+    @bot.tree.command(
+        name="resolver",
+        description="Alternativa gratis a Pro/Carbon: thinking HIGH + Python code_execution verificado.",
+    )
+    @app_commands.describe(problema="Problema matemático, lógica o código a verificar")
+    async def resolver_cmd(interaction: discord.Interaction, problema: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(problema):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.solve_pro_free(problema, user_name=user_name)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot.tree.command(
+        name="investigar",
+        description="Alternativa gratis a Deep Research: reporte con Google Search + URL Context.",
+    )
+    @app_commands.describe(tema="Tema para investigar y contrastar fuentes web")
+    async def investigar_cmd(interaction: discord.Interaction, tema: str) -> None:
+        user_name = resolve_user_name(interaction.user)
+        if await _is_blocked_content(tema):
+            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            await interaction.response.send_message(
+                format_reply(addressed),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        result = await apis.research_topic_free(tema)
+        addressed = format_user_reply(user_name, result)
+        await interaction.followup.send(
+            format_reply(addressed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     return apis

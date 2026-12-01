@@ -71,6 +71,11 @@ try:
         collect_backup_keys,
         resolve_scope_keys,
     )
+    from discord_bot.free_tier_creative import (
+        render_fallback_art_png,
+        render_storyboard_gif,
+        synthesize_music_wav,
+    )
     from discord_bot.free_tier_apis import (
         LIVE_MODEL,
         LIVE_TRANSLATE_MODEL,
@@ -145,6 +150,7 @@ except ModuleNotFoundError:
     _images_mod = _load_module("discord_bot.image_attachments", SRC_DIR / "discord_bot" / "image_attachments.py")
     _keys_mod = _load_module("discord_bot.api_keys", SRC_DIR / "discord_bot" / "api_keys.py")
     _ai_mod = _load_module("discord_bot.ai", SRC_DIR / "discord_bot" / "ai.py")
+    _creative_mod = _load_module("discord_bot.free_tier_creative", SRC_DIR / "discord_bot" / "free_tier_creative.py")
     _free_mod = _load_module("discord_bot.free_tier_apis", SRC_DIR / "discord_bot" / "free_tier_apis.py")
 
     InstanceLock = _lock_mod.InstanceLock
@@ -189,6 +195,9 @@ except ModuleNotFoundError:
     parse_dueto_lines = _free_mod.parse_dueto_lines
     resolve_audio_mime_type = _free_mod.resolve_audio_mime_type
     wav_bytes_to_pcm16_16k = _free_mod.wav_bytes_to_pcm16_16k
+    render_fallback_art_png = _creative_mod.render_fallback_art_png
+    render_storyboard_gif = _creative_mod.render_storyboard_gif
+    synthesize_music_wav = _creative_mod.synthesize_music_wav
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -1069,6 +1078,168 @@ class QuotaAndLockTests(unittest.TestCase):
                 self.assertIn("backup OK", live_txt)
                 self.assertEqual(live_wav[:4], b"RIFF")
                 self.assertEqual(live_called_keys, ["live-key-1", "main-backup-key"])
+
+    def test_free_tier_creative_alternatives_for_paid_features(self) -> None:
+        import asyncio
+        import io
+        import wave
+        from types import SimpleNamespace
+
+        # 1. Validación binaria de renderers locales sin dependencias externas
+        png_bytes = render_fallback_art_png("nebulosa azul", width=64, height=40)
+        self.assertEqual(png_bytes[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertIn(b"IEND", png_bytes)
+
+        wav_music = synthesize_music_wav([("C4", 0.5), ("E4", 0.5), ("G4", 1.0)], bpm=140)
+        self.assertEqual(wav_music[:4], b"RIFF")
+        self.assertEqual(wav_music[8:12], b"WAVE")
+        with wave.open(io.BytesIO(wav_music), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertGreater(wf.getnframes(), 0)
+
+        gif_bytes = render_storyboard_gif(4, palette_hex=["#111827", "#38BDF8", "#F472B6"], width=64, height=36)
+        self.assertEqual(gif_bytes[:6], b"GIF89a")
+        self.assertEqual(gif_bytes[-1:], b"\x3b")
+
+        # 2. Flujo completo de /dibujar, /musica, /animar, /mundo, /resolver y /investigar usando SOLO capa gratuita
+        used_models: list[str] = []
+        used_tools: list[object] = []
+
+        class FakeModels:
+            async def generate_content(self, **kwargs):
+                model_name = str(kwargs["model"])
+                used_models.append(model_name)
+                cfg = kwargs.get("config")
+                tools = cfg.get("tools") if isinstance(cfg, dict) else getattr(cfg, "tools", None)
+                if tools is not None:
+                    used_tools.append(tools)
+
+                prompt_text = str(kwargs.get("contents", "")).casefold()
+                if "melodía original" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "title": "Oda al Servidor Gratuito",
+                                "bpm": 128,
+                                "mood": "Synthwave irónico",
+                                "chords": "Am - F - C - G",
+                                "lyrics": "Cinco RPM y sigo en pie.",
+                                "notes": [["A4", 0.5], ["C5", 0.5], ["E5", 1.0]],
+                            }
+                        )
+                    )
+                if "storyboard animado" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "title": "Órbita Libre",
+                                "motion": "orbit",
+                                "palette_hex": ["#0F172A", "#22D3EE", "#F472B6"],
+                                "scenes": ["Inicio orbital", "Destello azul", "Giro final", "Silencio"],
+                            }
+                        )
+                    )
+                if "director de un mundo" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "location": "Puente de Mando",
+                                "hp": 95,
+                                "inventory": ["Lámpara de plasma", "Tarjeta de acceso"],
+                                "narrative": "Abres la compuerta y el reactor zumba estable.",
+                                "choices": ["Revisar consola", "Seguir al hangar", "Escanear"],
+                            }
+                        )
+                    )
+                if "dibuja" in prompt_text or "imagen png" in prompt_text:
+                    return SimpleNamespace(
+                        text="Gráfico generado sin gastar un centavo en Nano Banana.",
+                        candidates=[
+                            SimpleNamespace(
+                                content=SimpleNamespace(
+                                    parts=[
+                                        SimpleNamespace(
+                                            inline_data=SimpleNamespace(
+                                                data=png_bytes,
+                                                mime_type="image/png",
+                                            )
+                                        )
+                                    ]
+                                )
+                            )
+                        ],
+                    )
+                return SimpleNamespace(
+                    text="Resultado verificado gratuitamente.",
+                    candidates=[
+                        SimpleNamespace(
+                            grounding_metadata=SimpleNamespace(
+                                grounding_chunks=[
+                                    SimpleNamespace(web=SimpleNamespace(title="Doc Oficial", uri="https://ai.google.dev"))
+                                ]
+                            )
+                        )
+                    ],
+                )
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(models=FakeModels(), live=None))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = QuotaTracker(
+                quota_file=Path(tmp_dir) / "quota.json",
+                text_limit=20,
+                tts_limit=10,
+                text_rpm_limit=20,
+                tts_rpm_limit=20,
+                text_interval_seconds=0.0,
+                tts_interval_seconds=0.0,
+                now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=PACIFIC_TZ),
+            )
+
+            async def no_sleep(_s: float) -> None:
+                return None
+
+            service = AnswerService(quota_tracker=tracker, sleep_fn=no_sleep)
+            service._client = fake_client  # type: ignore[assignment]
+            apis = FreeTierGeminiApis(service)
+
+            # /dibujar
+            draw_txt, draw_bytes, draw_ext = asyncio.run(apis.draw_image_free("espiral de fibonacci"))
+            self.assertEqual(draw_ext, "png")
+            self.assertEqual(draw_bytes[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertIn("Nano Banana", draw_txt)
+
+            # /musica
+            mus_txt, mus_wav, mus_ok = asyncio.run(apis.compose_music_free("synthwave espacial"))
+            self.assertTrue(mus_ok)
+            self.assertIn("Oda al Servidor Gratuito", mus_txt)
+            self.assertEqual(mus_wav[:4], b"RIFF")
+
+            # /animar
+            ani_txt, ani_gif, ani_ok = asyncio.run(apis.animate_storyboard_free("estación espacial"))
+            self.assertTrue(ani_ok)
+            self.assertIn("Órbita Libre", ani_txt)
+            self.assertEqual(ani_gif[:6], b"GIF89a")
+
+            # /mundo (turno + reinicio)
+            w_txt = asyncio.run(apis.play_world_turn(channel_id=10, user_id=20, action="abrir compuerta", user_name="Ana"))
+            self.assertIn("Puente de Mando", w_txt)
+            self.assertIn("95/100", w_txt)
+            reset_txt = asyncio.run(apis.play_world_turn(channel_id=10, user_id=20, action="reiniciar", user_name="Ana"))
+            self.assertIn("Mundo reiniciado", reset_txt)
+
+            # /resolver y /investigar
+            pro_txt = asyncio.run(apis.solve_pro_free("calcula los primeros 5 primos"))
+            self.assertIn("Resultado verificado", pro_txt)
+            res_txt = asyncio.run(apis.research_topic_free("estado de python 3.13"))
+            self.assertIn("https://ai.google.dev", res_txt)
+
+            # Verifica que NUNCA se usó ningún modelo de pago
+            paid_prefixes = ("gemini-3.1-flash-lite-image", "gemini-nano-banana", "gemini-3-pro-image", "lyria-", "gemini-omni-", "genie-", "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "deep-research", "antigravity")
+            for used in used_models:
+                self.assertFalse(any(used.startswith(p) for p in paid_prefixes), f"Paid model used: {used}")
+            self.assertIn([{"code_execution": {}}], used_tools)
+            self.assertIn([{"google_search": {}}, {"url_context": {}}], used_tools)
 
 
 if __name__ == "__main__":
