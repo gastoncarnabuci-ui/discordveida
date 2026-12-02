@@ -1,4 +1,4 @@
-run = "node server.mjs & pip install -r requirements.txt --quiet && PYTHONPATH=src python -m discord_bot"
+run = "node server.mjs & (test -d venv || python3 -m venv venv) && ./venv/bin/pip install -r requirements.txt --quiet && PYTHONPATH=src ./venv/bin/python -m discord_bot"
 language = "python"
 
 [nix]
