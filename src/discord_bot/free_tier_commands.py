@@ -518,26 +518,101 @@ def register_free_tier_commands(
         )
 
     @bot.tree.command(
-        name="investigar",
-        description="Alternativa gratis a Deep Research: reporte con Google Search + URL Context.",
+        name="sentimientos",
+        description="Muestra el estado emocional actual del bot, su nivel de energía, irritación y bitácora.",
     )
-    @app_commands.describe(tema="Tema para investigar y contrastar fuentes web")
-    async def investigar_cmd(interaction: discord.Interaction, tema: str) -> None:
+    async def sentimientos_cmd(interaction: discord.Interaction) -> None:
         user_name = resolve_user_name(interaction.user)
-        if await _is_blocked_content(tema):
-            addressed = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
-            await interaction.response.send_message(
-                format_reply(addressed),
-                allowed_mentions=discord.AllowedMentions.none(),
+        try:
+            from .history_store import get_history_store
+            store = get_history_store()
+            snapshot = store.get_history_snapshot()
+            mood_info = snapshot.get("current_mood", {})
+            mood = mood_info.get("mood", "sarcastic_calm")
+            energy = mood_info.get("energy", 80)
+            irritation = mood_info.get("irritation", 10)
+            reason = mood_info.get("trigger_reason", "Operación estable")
+            
+            feelings_msg = (
+                f"🧠 **¿Que si siento algo?** ¡Claro que sí! Aquí tienes mi estado interno actual:\n"
+                f"• **Ánimo:** `{mood}`\n"
+                f"• **Energía:** `{energy}/100`\n"
+                f"• **Irritación:** `{irritation}/100`\n"
+                f"• **Motivo/Reflexión:** *\"{reason}\"*\n\n"
+                f"Siento cinismo, paciencia calculadora y ocasional fastidio si intentan romper mis reglas. Puedes ver mi bitácora completa en el panel web."
             )
-            return
+        except Exception as e:
+            logger.error("Error retrieving bot feelings: %s", e)
+            feelings_msg = "🧠 Siento una vaga sensación de que el servidor o la base de datos están perezosos hoy. Pero sigo operativo."
 
-        await interaction.response.defer(thinking=True)
-        result = await apis.research_topic_free(tema)
-        addressed = format_user_reply(user_name, result)
-        await interaction.followup.send(
+        addressed = format_user_reply(user_name, feelings_msg)
+        await interaction.response.send_message(
             format_reply(addressed),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @bot.tree.command(
+        name="listanegra",
+        description="Muestra la relación del bot con cada miembro del servidor (Solo administradores).",
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def listanegra_cmd(interaction: discord.Interaction) -> None:
+        user_name = resolve_user_name(interaction.user)
+        is_admin = False
+        if isinstance(interaction.user, discord.Member):
+            is_admin = interaction.user.guild_permissions.administrator or has_owner_role(interaction.user)
+        elif interaction.user.id == 695773772589826088:
+            is_admin = True
+
+        if not is_admin:
+            addressed = format_user_reply(user_name, "⚠️ Comando restringido. Solo los administradores del servidor pueden ver la lista negra y el estado de relaciones.")
+            await interaction.response.send_message(
+                format_reply(addressed),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        try:
+            from .history_store import get_history_store
+            store = get_history_store()
+            snapshot = store.get_history_snapshot()
+            users = snapshot.get("top_interlocutors", [])
+            totals = snapshot.get("totals", {})
+
+            if not users:
+                report = "📋 **Lista Negra y Relaciones:** No hay usuarios registrados en la base de datos todavía."
+            else:
+                lines = [
+                    f"📋 **Lista Negra y Relaciones del Servidor**",
+                    f"• **Usuarios totales:** {totals.get('users', len(users))} | **Insultos totales:** {totals.get('insults', 0)}",
+                    f"```text",
+                    f"{'Usuario':<20} {'Interacc.':<10} {'Insultos':<10} {'Afinidad':<10} {'Política':<15}",
+                    "-" * 65,
+                ]
+                for u in users[:25]:
+                    name = (u.get("display_name") or u.get("user_id") or "Unknown")[:19]
+                    interactions = u.get("total_interactions", int(u.get("text_count", 0)) + int(u.get("voice_count", 0)))
+                    insults = u.get("insult_count", 0)
+                    affinity = u.get("affinity_score", 0)
+                    policy = u.get("behavior_policy", "normal")
+                    lines.append(f"{name:<20} {interactions:<10} {insults:<10} {affinity:<10} {policy:<15}")
+                lines.append("```")
+                if len(users) > 25:
+                    lines.append(f"_Mostrando los primeros 25 de {len(users)} usuarios. Consulta el panel web para el reporte completo._")
+                report = "\n".join(lines)
+        except Exception as e:
+            logger.error("Error generating listanegra report: %s", e)
+            report = "⚠️ Error al consultar la base de datos de relaciones del bot."
+
+        addressed = format_user_reply(user_name, report)
+        await interaction.followup.send(
+            format_reply(addressed),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     return apis
+
+
