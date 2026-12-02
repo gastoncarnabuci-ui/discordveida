@@ -1,4 +1,4 @@
-run = "node server.mjs & python -m discord_bot"
+run = "node server.mjs & pip install -r requirements.txt --quiet && PYTHONPATH=src python -m discord_bot"
 language = "python"
 
 [nix]
