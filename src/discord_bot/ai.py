@@ -12,6 +12,7 @@ import time
 import wave
 from collections import deque
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Deque
 
 from google import genai
@@ -20,7 +21,8 @@ from google.genai import errors, types
 from .canned_responses import TtsAudioCache, match_simple_response
 from .api_keys import KeyPool
 from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
-from .quota import DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
+from .history_store import HistoryStore, get_history_store
+from .quota import DEFAULT_QUOTA_FILE, DailyQuotaExceeded, GlobalRateLimitExceeded, QuotaTracker
 from .semantic_cache import SemanticCache
 from .gemini_tools import build_generate_config, should_enable_google_search
 from .image_attachments import build_image_parts
@@ -138,6 +140,7 @@ class AnswerService:
         fallback_tts_model: str | None = None,
         tts_voice: str | None = None,
         key_pool: KeyPool | None = None,
+        history_store: HistoryStore | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._client: genai.Client | None = None
@@ -151,6 +154,27 @@ class AnswerService:
         self._tts_cache = tts_cache or TtsAudioCache()
         self._semantic_cache = semantic_cache or SemanticCache()
         self._sleep_fn = sleep_fn
+        if history_store is not None:
+            self._history_store = history_store
+        elif quota_tracker is not None and Path(quota_tracker.path) != Path(DEFAULT_QUOTA_FILE):
+            base_dir = Path(quota_tracker.path).parent
+            self._history_store = HistoryStore(
+                db_path=base_dir / "bot_history.db",
+                snapshot_path=base_dir / "bot_history_snapshot.json",
+                diary_dir=base_dir / "diary",
+            )
+        else:
+            self._history_store = get_history_store()
+
+        try:
+            self._history_store.ensure_today_diary()
+            for key, turns in self._history_store.get_recent_channel_user_histories(
+                limit_per_pair=min(6, MAX_HISTORY_MESSAGES),
+            ).items():
+                self._histories[key] = deque(turns, maxlen=MAX_HISTORY_MESSAGES)
+        except Exception as err:
+            logger.debug("Could not hydrate history store on startup: %s", err)
+
         self.model = (model or os.getenv("GEMINI_MODEL", "") or MODEL).strip() or DEFAULT_MODEL
         self.fallback_model = (
             fallback_model if fallback_model is not None else (os.getenv("GEMINI_FALLBACK_MODEL", "") or FALLBACK_MODEL)
@@ -172,15 +196,50 @@ class AnswerService:
     async def preload_semantic_faqs(self) -> int:
         return await self._semantic_cache.preload_faqs()
 
+    def _record_turn(
+        self,
+        *,
+        user_id: int,
+        user_name: str | None,
+        channel_id: int,
+        source: str,
+        response_mode: str,
+        user_input: str,
+        bot_reply: str,
+        model_used: str = "",
+        quota_pressure: bool = False,
+    ) -> None:
+        try:
+            self._history_store.record_interaction(
+                user_id=user_id,
+                display_name=(user_name or "").strip() or f"User {user_id}",
+                channel_id=channel_id,
+                source=source,
+                response_mode=response_mode,
+                user_input=user_input,
+                bot_reply=bot_reply,
+                model_used=model_used,
+                quota_pressure=quota_pressure,
+            )
+        except Exception as err:
+            logger.debug("Could not record interaction to history store: %s", err)
+
     def _system_instruction(self, reply_number: int) -> str:
+        base = SYSTEM_PROMPT
         if reply_number % 3 == 0:
-            return (
-                SYSTEM_PROMPT
+            base = (
+                base
                 + "\nEn esta respuesta puedes añadir un insulto cómico muy suave "
                 "sobre la situación o la decisión, no sobre rasgos personales. "
                 "Omítelo por completo si el tema es delicado o requiere seriedad."
             )
-        return SYSTEM_PROMPT
+        try:
+            cue = self._history_store.build_prompt_cue()
+            if cue:
+                return f"{base}\n{cue}"
+        except Exception:
+            pass
+        return base
 
     def _get_client_for_key(self, api_key: str) -> genai.Client:
         cached = self._clients_by_key.get(api_key)
@@ -329,6 +388,15 @@ class AnswerService:
                 history.append({"role": "user", "content": question})
                 history.append({"role": "assistant", "content": SEXUAL_REFUSAL_MESSAGE})
                 self._reply_counts[user_id] = reply_number
+                self._record_turn(
+                    user_id=user_id,
+                    user_name=user_name,
+                    channel_id=channel_id,
+                    source="text",
+                    response_mode="short",
+                    user_input=question,
+                    bot_reply=SEXUAL_REFUSAL_MESSAGE,
+                )
                 return SEXUAL_REFUSAL_MESSAGE
 
             if not has_images:
@@ -337,6 +405,15 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": canned})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="canned",
+                        response_mode="canned",
+                        user_input=question,
+                        bot_reply=canned,
+                    )
                     return canned
 
             if not has_images and not enable_search:
@@ -350,6 +427,15 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": semantic_hit.answer})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="cached",
+                        response_mode="cached",
+                        user_input=question,
+                        bot_reply=semantic_hit.answer,
+                    )
                     return semantic_hit.answer
 
             contents = [
@@ -383,11 +469,33 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
-                return (
+                quota_msg = (
                     f"Se alcanzó el límite diario de texto de Gemini ({error.used}/{error.limit}). "
                     "Se reinicia a la medianoche de America/Los_Angeles."
                 )
+                self._record_turn(
+                    user_id=user_id,
+                    user_name=user_name,
+                    channel_id=channel_id,
+                    source="text",
+                    response_mode="error",
+                    user_input=question,
+                    bot_reply=quota_msg,
+                    quota_pressure=True,
+                )
+                return quota_msg
             except GlobalRateLimitExceeded as error:
                 logger.warning("Gemini global RPM limit reached (%s/min). Trying OpenRouter backup.", error.limit)
                 backup_reply = await ask_openrouter_backup(
@@ -398,11 +506,33 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
-                return (
+                rpm_msg = (
                     f"Se alcanzó el límite global de solicitudes por minuto ({error.limit}/min). "
                     "Espera un momento e inténtalo de nuevo."
                 )
+                self._record_turn(
+                    user_id=user_id,
+                    user_name=user_name,
+                    channel_id=channel_id,
+                    source="text",
+                    response_mode="error",
+                    user_input=question,
+                    bot_reply=rpm_msg,
+                    quota_pressure=True,
+                )
+                return rpm_msg
 
             config = build_generate_config(
                 system_instruction=self._system_instruction(reply_number),
@@ -451,8 +581,31 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
-                return gemini_error_reply(status_code, model_name=self.model)
+                err_reply = gemini_error_reply(status_code, model_name=self.model)
+                self._record_turn(
+                    user_id=user_id,
+                    user_name=user_name,
+                    channel_id=channel_id,
+                    source="text",
+                    response_mode="error",
+                    user_input=question,
+                    bot_reply=err_reply,
+                    model_used=self.model,
+                    quota_pressure=str(status_code or "") in {"429", "RESOURCE_EXHAUSTED"},
+                )
+                return err_reply
             except TimeoutError:
                 self._quota.release_text()
                 logger.warning("Gemini API request timed out. Trying OpenRouter backup.")
@@ -464,6 +617,17 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
                 return "Gemini tardó demasiado en responder. Inténtalo otra vez en un momento."
             except RuntimeError as error:
@@ -477,6 +641,17 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
                 return "Falta configurar la clave de Gemini. Avísale a quien administra este bot."
             except Exception as error:
@@ -494,6 +669,17 @@ class AnswerService:
                     history.append({"role": "user", "content": question})
                     history.append({"role": "assistant", "content": backup_reply})
                     self._reply_counts[user_id] = reply_number
+                    self._record_turn(
+                        user_id=user_id,
+                        user_name=user_name,
+                        channel_id=channel_id,
+                        source="backup_free",
+                        response_mode="backup_free",
+                        user_input=question,
+                        bot_reply=backup_reply,
+                        model_used="openrouter:free",
+                        quota_pressure=True,
+                    )
                     return backup_reply
                 return "No pude obtener una respuesta de Gemini. Inténtalo de nuevo en un momento."
 
@@ -506,6 +692,16 @@ class AnswerService:
             history.append({"role": "user", "content": question})
             history.append({"role": "assistant", "content": answer})
             self._reply_counts[user_id] = reply_number
+            self._record_turn(
+                user_id=user_id,
+                user_name=user_name,
+                channel_id=channel_id,
+                source="text",
+                response_mode="normal",
+                user_input=question,
+                bot_reply=answer,
+                model_used=self.model,
+            )
             if not has_images and not enable_search:
                 try:
                     await self._semantic_cache.store(
@@ -658,14 +854,27 @@ class AnswerService:
                 return "", True
             self._last_request[user_id] = time.monotonic()
             canned_voice = match_simple_response(transcript)
+            voice_mode = "normal"
             if is_sexual_query(transcript) or is_sexual_query(answer):
                 answer = SEXUAL_REFUSAL_MESSAGE
+                voice_mode = "short"
             elif canned_voice is not None:
                 answer = canned_voice
+                voice_mode = "canned"
 
             history.append({"role": "user", "content": f"[Voz] {transcript}"})
             history.append({"role": "assistant", "content": answer})
             self._reply_counts[user_id] = reply_number
+            self._record_turn(
+                user_id=user_id,
+                user_name=user_name,
+                channel_id=channel_id,
+                source="voice",
+                response_mode=voice_mode,
+                user_input=transcript,
+                bot_reply=answer,
+                model_used=self.model,
+            )
             return answer, True
 
     @staticmethod

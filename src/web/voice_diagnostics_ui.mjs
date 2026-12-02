@@ -463,15 +463,20 @@ export function renderVoiceDiagnosticsPage({
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
       }
 
-      .search-input {
+      .search-input,
+      .select-input {
         min-height: 40px;
-        min-width: 240px;
+        min-width: 180px;
         padding: 8px 12px;
         border: 1px solid var(--border-strong);
         border-radius: 8px;
         background: var(--bg-surface);
         color: var(--text-primary);
         font-size: 13px;
+      }
+
+      .search-input {
+        min-width: 240px;
       }
 
       .table-wrap {

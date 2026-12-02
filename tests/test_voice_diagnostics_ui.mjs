@@ -10,6 +10,10 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import {
+  formatHistoryExport,
+  readBotHistory,
+} from "../src/web/bot_history_helpers.mjs";
+import {
   getPacificDateString,
   readBotStatus,
 } from "../src/web/bot_status_helpers.mjs";
@@ -371,3 +375,183 @@ test("BotStatusDashboard renders real-time connection, rate limits, and remainin
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("readBotHistory aggregates snapshot, daily diary by date, replit.md, ETag GitHub fallback, and exports", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "veida-history-"));
+  try {
+    const diaryDir = path.join(tmpDir, "data", "diary");
+    await fs.mkdir(diaryDir, { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, "replit.md"),
+      "# Discord Answer Bot\n\n## Pendientes\n- Resolver DAVE\n- Historial persistente\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(diaryDir, "2026-12-01.md"),
+      [
+        "# Bitácora diaria — 2026-12-01",
+        "",
+        "- Estado inicial: `engaged` (Energía 85/100 · Irritación 10/100)",
+        "- Origen de arranque: `nuevo_dia`",
+        "",
+        "## Reglas y notas activas",
+        "- user_id=202 · policy=temp_ignore · until=2026-12-01T12:00:00 · note=Spam repetido",
+        "",
+        "## Registro cronológico",
+        "- [10:15:00] **interaction** · mode=canned · mood=engaged (E:88/I:8) · user=Gaston (101) — \"hola\" -> \"Hola humano.\"",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "data", "bot_history_snapshot.json"),
+      JSON.stringify({
+        updated_at: "2026-12-01T18:00:00Z",
+        current_mood: {
+          mood: "engaged",
+          energy: 88,
+          irritation: 8,
+          trigger_reason: "Conversación activa por voz",
+        },
+        totals: {
+          users: 1,
+          conversations: 2,
+          voice_turns: 1,
+          text_turns: 1,
+          saved_quota_turns: 1,
+          ignored_turns: 0,
+          insults: 0,
+        },
+        top_interlocutors: [
+          {
+            user_id: "101",
+            display_name: "Gaston",
+            text_count: 1,
+            voice_count: 1,
+            total_interactions: 2,
+            insult_count: 0,
+            reaction_count: 1,
+            ignored_count: 0,
+            last_channel: "55",
+            first_seen_at: "2026-12-01T17:00:00Z",
+            last_seen_at: "2026-12-01T18:00:00Z",
+            affinity_score: 5,
+            behavior_policy: "normal",
+            policy_until: "",
+            behavior_note: "",
+          },
+        ],
+        recent_conversations: [
+          {
+            id: 1,
+            user_id: "101",
+            display_name: "Gaston",
+            channel_id: "55",
+            source: "canned",
+            response_mode: "canned",
+            user_input: "hola",
+            bot_reply: "Hola humano.",
+            mood_at_reply: "engaged",
+            model_used: "",
+            created_at: "2026-12-01T18:00:00Z",
+          },
+        ],
+        mood_events: [],
+        diary: {
+          today_date: "2026-12-01",
+          available_dates: ["2026-12-01"],
+          active_policies: [{ user_id: "202", policy: "temp_ignore", until: "", note: "Spam repetido" }],
+        },
+      }),
+      "utf8",
+    );
+
+    let githubCalls = 0;
+    const mockGithubFetch = async (_url, opts) => {
+      githubCalls += 1;
+      if (opts?.headers?.["If-None-Match"] === '"etag-1"') {
+        return { status: 304, ok: false, headers: { get: () => '"etag-1"' } };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: () => '"etag-1"' },
+        json: async () => [
+          {
+            sha: "abc1234567",
+            commit: { author: { name: "Gaston", date: "2026-12-01T17:50:00Z" }, message: "feat: diary" },
+          },
+        ],
+      };
+    };
+
+    const t0 = new Date("2026-12-01T18:00:00Z");
+    const history = await readBotHistory({
+      rootDir: tmpDir,
+      env: { GITHUB_REPO: "gaston/veida-bot" },
+      date: "2026-12-01",
+      now: t0,
+      gitReader: async () => ({ available: false, commits: [], source: "none", note: "" }),
+      githubFetcher: mockGithubFetch,
+    });
+
+    assert.equal(history.currentMood.mood, "engaged");
+    assert.equal(history.topInterlocutors[0].display_name, "Gaston");
+    assert.equal(history.diary.selected.entries.length, 1);
+    assert.equal(history.diary.selected.entries[0].response_mode, "canned");
+    assert.equal(history.replit.pendingItems.length, 2);
+    assert.equal(history.git.commits.length, 1);
+    assert.equal(githubCalls, 1);
+
+    // 16m later -> ETag 304 reuses cache with 0 quota consumed
+    const tLater = new Date("2026-12-01T18:16:00Z");
+    const history304 = await readBotHistory({
+      rootDir: tmpDir,
+      env: { GITHUB_REPO: "gaston/veida-bot" },
+      date: "2026-12-01",
+      now: tLater,
+      gitReader: async () => ({ available: false, commits: [], source: "none", note: "" }),
+      githubFetcher: mockGithubFetch,
+    });
+    assert.equal(history304.git.source, "github_etag_304");
+    assert.equal(history304.git.commits[0].sha, "abc1234");
+
+    const mdExport = formatHistoryExport({ history, format: "markdown" });
+    assert.match(mdExport.body, /Top Interlocutors/);
+    assert.match(mdExport.body, /Daily Diary \(2026-12-01\)/);
+    assert.match(mdExport.body, /abc1234/);
+
+    const outDir = await fs.mkdtemp(path.resolve("tests/.tmp-ssr-history-"));
+    try {
+      const outFile = path.join(outDir, "BotStatusDashboard.mjs");
+      await esbuild.build({
+        entryPoints: [path.resolve("src/web/BotStatusDashboard.tsx")],
+        outfile: outFile,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        external: ["react"],
+        jsx: "automatic",
+      });
+      const mod = await import(pathToFileURL(outFile).href);
+      const BotStatusDashboard = mod.BotStatusDashboard || mod.default;
+      const sampleStatus = await readBotStatus({ rootDir: tmpDir, now: t0, env: {} });
+      const html = renderToStaticMarkup(
+        React.createElement(BotStatusDashboard, {
+          initialData: sampleStatus,
+          initialHistory: history,
+        }),
+      );
+      assert.match(html, /Mood, Daily Diary &amp; Social Pulse/);
+      assert.match(html, /Top Interlocutors &amp; Behavior Policies/);
+      assert.match(html, /Bitácora Diaria · 2026-12-01\.md/);
+      assert.match(html, /Gaston/);
+      assert.match(html, /Export Markdown/);
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true });
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+

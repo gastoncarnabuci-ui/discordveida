@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { formatHistoryExport, readBotHistory } from "./src/web/bot_history_helpers.mjs";
 import { readBotStatus } from "./src/web/bot_status_helpers.mjs";
 import { renderVoiceDiagnosticsPage } from "./src/web/voice_diagnostics_ui.mjs";
 
@@ -114,7 +115,8 @@ function getRuntimeConfig() {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = (req.url || "/").split("?")[0];
+  const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+  const url = parsedUrl.pathname;
 
   try {
     if (req.method === "GET" && (url === "/healthz" || url === "/api/healthz")) {
@@ -178,6 +180,32 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "no-store",
       });
       res.end(JSON.stringify({ insults }));
+      return;
+    }
+
+    if (req.method === "GET" && url === "/api/bot-history") {
+      const dateParam = parsedUrl.searchParams.get("date") || "";
+      const payload = await readBotHistory({ rootDir: ROOT_DIR, date: dateParam });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (req.method === "GET" && url === "/api/history-export") {
+      const dateParam = parsedUrl.searchParams.get("date") || "";
+      const formatParam = parsedUrl.searchParams.get("format") || "markdown";
+      const history = await readBotHistory({ rootDir: ROOT_DIR, date: dateParam });
+      const exported = formatHistoryExport({ history, format: formatParam });
+      const fileDate = history.diary?.selectedDate || "snapshot";
+      res.writeHead(200, {
+        "Content-Type": exported.contentType,
+        "Content-Disposition": `attachment; filename="veida-history-${fileDate}.${exported.extension}"`,
+        "Cache-Control": "no-store",
+      });
+      res.end(exported.body);
       return;
     }
 

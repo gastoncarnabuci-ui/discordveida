@@ -5,6 +5,7 @@ import copy
 import logging
 import os
 import re
+import time
 
 import discord
 from discord import app_commands
@@ -15,6 +16,7 @@ from .ai import AnswerService, UserCooldown
 from .canned_responses import PreRecordedResponseManager
 from .content_filter import SEXUAL_REFUSAL_MESSAGE, is_sexual_query
 from .dave_voice import DaveVoiceRecvClient
+from .history_store import HistoryStore, get_history_store
 from .instance_lock import InstanceLock, InstanceLockError
 from .insult_logger import log_insult
 from .presence_audio import get_or_create_presence_audio
@@ -107,7 +109,13 @@ def format_user_reply(user_name: str, answer: str) -> str:
     return f"{name}, {text}"
 
 
-async def _handle_insult_penalty(message: discord.Message, question: str, answer_service: AnswerService) -> str:
+async def _handle_insult_penalty(
+    message: discord.Message,
+    question: str,
+    answer_service: AnswerService,
+    *,
+    history_store: HistoryStore | None = None,
+) -> str:
     INSULT_KEYWORDS = {
         "tonto", "estupido", "estúpido", "idiota", "imbecil", "imbécil",
         "boludo", "pelotudo", "inutil", "inútil", "basura", "tarado",
@@ -117,6 +125,13 @@ async def _handle_insult_penalty(message: discord.Message, question: str, answer
     words = re.findall(r'\w+', question.lower())
     if any(w in INSULT_KEYWORDS for w in words):
         log_insult(message.author.id, message.author.name, question)
+        if history_store is not None:
+            history_store.record_insult(
+                user_id=message.author.id,
+                display_name=resolve_user_name(message.author) or getattr(message.author, "name", "") or str(message.author.id),
+                channel_id=getattr(getattr(message, "channel", None), "id", 0) or 0,
+                insult_text=question,
+            )
         logger.warning(
             "¡INSULTO DETECTADO! Usuario: %s (ID: %s) dijo: %r",
             message.author,
@@ -137,9 +152,18 @@ async def _apply_calibrated_insult_penalty(
     message: discord.Message,
     question: str,
     answer_service: AnswerService,
+    *,
+    history_store: HistoryStore | None = None,
 ) -> str:
     """Penaliza insultos indirectos o sarcasmo hostil detectados por DecisionRouter."""
     log_insult(message.author.id, message.author.name, question)
+    if history_store is not None:
+        history_store.record_insult(
+            user_id=message.author.id,
+            display_name=resolve_user_name(message.author) or getattr(message.author, "name", "") or str(message.author.id),
+            channel_id=getattr(getattr(message, "channel", None), "id", 0) or 0,
+            insult_text=question,
+        )
     logger.warning(
         "¡INSULTO INDIRECTO DETECTADO (gemini-decision-1)! Usuario: %s (ID: %s) dijo: %r",
         message.author,
@@ -248,17 +272,60 @@ def build_bot(
     decision_router: DecisionRouter | None = None,
     voice_wake_gate: VoiceWakeGate | None = None,
     semantic_cache: SemanticCache | None = None,
+    history_store: HistoryStore | None = None,
 ) -> commands.Bot:
     _ensure_opus_loaded()
     intents = discord.Intents.default()
     intents.message_content = True
     intents.voice_states = True
-    answer_service = answer_service or AnswerService()
+    active_history_store = (
+        history_store
+        or (getattr(answer_service, "_history_store", None) if answer_service is not None else None)
+        or get_history_store()
+    )
+    try:
+        active_history_store.ensure_today_diary()
+    except Exception as err:
+        logger.warning("Could not initialize today's diary on startup: %s", err)
+    answer_service = answer_service or AnswerService(history_store=active_history_store)
     reaction_service = reaction_service or MessageReactionService()
     prerecorded_responses = prerecorded_responses or PreRecordedResponseManager()
     decision_router = decision_router or DecisionRouter()
     voice_wake_gate = voice_wake_gate or VoiceWakeGate()
     active_semantic_cache = semantic_cache or getattr(answer_service, "_semantic_cache", None) or SemanticCache()
+    extended_cooldown_last_seen: dict[int, float] = {}
+
+    def _should_ignore_from_diary(
+        user_id: int,
+        user_name: str,
+        channel_id: int,
+        preview_text: str,
+    ) -> tuple[bool, str]:
+        try:
+            should_ignore, policy, note = active_history_store.evaluate_user_policy(user_id)
+        except Exception:
+            return False, "normal"
+        if should_ignore:
+            try:
+                active_history_store.record_interaction(
+                    user_id=user_id,
+                    display_name=user_name or f"User {user_id}",
+                    channel_id=channel_id,
+                    source="ignored",
+                    response_mode="ignored",
+                    user_input=preview_text,
+                    bot_reply=f"(ignorado por bitácora: {note or policy})",
+                )
+            except Exception:
+                pass
+            return True, policy
+        if policy == "extended_cooldown":
+            now_mono = time.monotonic()
+            last_seen = extended_cooldown_last_seen.get(user_id, 0.0)
+            if now_mono - last_seen < 20.0:
+                return True, "extended_cooldown"
+            extended_cooldown_last_seen[user_id] = now_mono
+        return False, policy
 
     async def _lookup_semantic_cache(question: str) -> str | None:
         if not active_semantic_cache.is_enabled():
@@ -446,6 +513,14 @@ def build_bot(
             )
             if emoji:
                 await add_reaction(emoji)
+                try:
+                    active_history_store.record_reaction(
+                        user_id=message.author.id,
+                        display_name=resolve_user_name(message.author) or message.author.name,
+                        channel_id=channel_id,
+                    )
+                except Exception:
+                    pass
         except asyncio.CancelledError:
             return
         except (discord.Forbidden, discord.HTTPException):
@@ -464,6 +539,13 @@ def build_bot(
         if speaker is None:
             speaker = bot.get_user(user_id)
         user_name = resolve_user_name(speaker)
+        ignored_by_diary, ignore_policy = _should_ignore_from_diary(
+            user_id, user_name, guild_id, "[audio de voz]"
+        )
+        if ignored_by_diary:
+            diag.record_utterance_stage(guild_id, user_id, f"diary_policy_{ignore_policy}")
+            logger.info("Skipped voice utterance from user %s due to diary policy (%s).", user_id, ignore_policy)
+            return
         fallback_channel = listening_channels.get(guild_id)
         if fallback_channel is None and guild is not None:
             fallback_channel = _announcement_channel(guild)
@@ -639,8 +721,27 @@ def build_bot(
     @app_commands.describe(pregunta="Tu pregunta (máximo 1500 caracteres)")
     async def preguntar(interaction: discord.Interaction, pregunta: str) -> None:
         user_name = resolve_user_name(interaction.user)
+        channel_id = interaction.channel_id or interaction.user.id
+        ignored_by_diary, _ = _should_ignore_from_diary(
+            interaction.user.id, user_name, channel_id, pregunta
+        )
+        if ignored_by_diary:
+            await interaction.response.send_message(
+                "Estás en pausa temporal en mi bitácora por spam o hostilidad reciente. Inténtalo más tarde.",
+                ephemeral=True,
+            )
+            return
         if is_sexual_query(pregunta):
             addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            active_history_store.record_interaction(
+                user_id=interaction.user.id,
+                display_name=user_name or interaction.user.name,
+                channel_id=channel_id,
+                source="command",
+                response_mode="short",
+                user_input=pregunta,
+                bot_reply=SEXUAL_REFUSAL_MESSAGE,
+            )
             await interaction.response.send_message(
                 format_reply(addressed_answer),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -651,6 +752,15 @@ def build_bot(
         prerecorded = prerecorded_responses.match(pregunta)
         if prerecorded is not None:
             addressed_answer = format_user_reply(user_name, prerecorded)
+            active_history_store.record_interaction(
+                user_id=interaction.user.id,
+                display_name=user_name or interaction.user.name,
+                channel_id=channel_id,
+                source="canned",
+                response_mode="canned",
+                user_input=pregunta,
+                bot_reply=prerecorded,
+            )
             await interaction.response.send_message(
                 format_reply(addressed_answer),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -669,9 +779,16 @@ def build_bot(
             await speak_if_connected(interaction.guild_id, addressed_answer)
             return
         if decision.category == "charla_trivial" and not decision.should_answer:
-            addressed_answer = format_user_reply(
-                user_name,
-                "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos.",
+            trivial_msg = "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos."
+            addressed_answer = format_user_reply(user_name, trivial_msg)
+            active_history_store.record_interaction(
+                user_id=interaction.user.id,
+                display_name=user_name or interaction.user.name,
+                channel_id=channel_id,
+                source="command",
+                response_mode="short",
+                user_input=pregunta,
+                bot_reply=trivial_msg,
             )
             await interaction.followup.send(
                 format_reply(addressed_answer),
@@ -683,14 +800,21 @@ def build_bot(
         cached_answer = await _lookup_semantic_cache(pregunta)
         if cached_answer is not None:
             addressed_answer = format_user_reply(user_name, cached_answer)
+            active_history_store.record_interaction(
+                user_id=interaction.user.id,
+                display_name=user_name or interaction.user.name,
+                channel_id=channel_id,
+                source="cached",
+                response_mode="cached",
+                user_input=pregunta,
+                bot_reply=cached_answer,
+            )
             await interaction.followup.send(
                 format_reply(addressed_answer),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             await speak_if_connected(interaction.guild_id, addressed_answer)
             return
-
-        channel_id = interaction.channel_id or interaction.user.id
         try:
             answer = await answer_service.answer(
                 user_id=interaction.user.id,
@@ -1270,9 +1394,25 @@ def build_bot(
             )
             return
 
+        ignored_by_diary, ignore_policy = _should_ignore_from_diary(
+            message.author.id, user_name, message.channel.id, question
+        )
+        if ignored_by_diary:
+            logger.info("Message from user %s ignored by diary policy (%s).", message.author.id, ignore_policy)
+            return
+
         decision = await decision_router.evaluate(question)
         if is_sexual_query(question) or decision.is_sexual:
             addressed_answer = format_user_reply(user_name, SEXUAL_REFUSAL_MESSAGE)
+            active_history_store.record_interaction(
+                user_id=message.author.id,
+                display_name=user_name or message.author.name,
+                channel_id=message.channel.id,
+                source="text",
+                response_mode="short",
+                user_input=question,
+                bot_reply=SEXUAL_REFUSAL_MESSAGE,
+            )
             await message.reply(
                 format_reply(addressed_answer),
                 mention_author=False,
@@ -1286,14 +1426,27 @@ def build_bot(
                 )
             return
 
-        insult_roast = await _handle_insult_penalty(message, question, answer_service)
+        insult_roast = await _handle_insult_penalty(
+            message, question, answer_service, history_store=active_history_store
+        )
         if not insult_roast and decision.is_insult:
-            insult_roast = await _apply_calibrated_insult_penalty(message, question, answer_service)
+            insult_roast = await _apply_calibrated_insult_penalty(
+                message, question, answer_service, history_store=active_history_store
+            )
 
         prerecorded = None if image_parts else prerecorded_responses.match(question)
         if prerecorded is not None:
             final_prerecorded = (insult_roast + prerecorded) if insult_roast else prerecorded
             addressed_answer = format_user_reply(user_name, final_prerecorded)
+            active_history_store.record_interaction(
+                user_id=message.author.id,
+                display_name=user_name or message.author.name,
+                channel_id=message.channel.id,
+                source="canned",
+                response_mode="insult_penalty" if insult_roast else "canned",
+                user_input=question,
+                bot_reply=final_prerecorded,
+            )
             await message.reply(
                 format_reply(addressed_answer),
                 mention_author=False,
@@ -1313,9 +1466,16 @@ def build_bot(
             and not image_parts
             and not insult_roast
         ):
-            trivial_reply = format_user_reply(
-                user_name,
-                "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos.",
+            trivial_body = "Interesante aporte trivial. Avísame cuando tengas una consulta digna de mis circuitos."
+            trivial_reply = format_user_reply(user_name, trivial_body)
+            active_history_store.record_interaction(
+                user_id=message.author.id,
+                display_name=user_name or message.author.name,
+                channel_id=message.channel.id,
+                source="text",
+                response_mode="short",
+                user_input=question,
+                bot_reply=trivial_body,
             )
             await message.reply(
                 format_reply(trivial_reply),
@@ -1333,6 +1493,15 @@ def build_bot(
         if not image_parts and es_consulta_muy_corta(question):
             short_body = (insult_roast + SHORT_QUERY_REPLY) if insult_roast else SHORT_QUERY_REPLY
             addressed_answer = format_user_reply(user_name, short_body)
+            active_history_store.record_interaction(
+                user_id=message.author.id,
+                display_name=user_name or message.author.name,
+                channel_id=message.channel.id,
+                source="text",
+                response_mode="insult_penalty" if insult_roast else "short",
+                user_input=question,
+                bot_reply=short_body,
+            )
             await message.reply(
                 format_reply(addressed_answer),
                 mention_author=False,
@@ -1351,6 +1520,15 @@ def build_bot(
             if cached_answer is not None:
                 final_cached = (insult_roast + cached_answer) if insult_roast else cached_answer
                 addressed_answer = format_user_reply(user_name, final_cached)
+                active_history_store.record_interaction(
+                    user_id=message.author.id,
+                    display_name=user_name or message.author.name,
+                    channel_id=message.channel.id,
+                    source="cached",
+                    response_mode="insult_penalty" if insult_roast else "cached",
+                    user_input=question,
+                    bot_reply=final_cached,
+                )
                 await message.reply(
                     format_reply(addressed_answer),
                     mention_author=False,

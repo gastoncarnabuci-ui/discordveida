@@ -1826,6 +1826,110 @@ class QuotaAndLockTests(unittest.TestCase):
 
         asyncio.run(run_check())
 
+    def test_daily_diary_creation_restart_append_carryover_and_policy_gate(self) -> None:
+        from datetime import timedelta
+        from discord_bot.history_store import HistoryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db_path = base / "bot_history.db"
+            snap_path = base / "bot_history_snapshot.json"
+            diary_dir = base / "diary"
+
+            day1_time = [datetime(2026, 12, 1, 10, 15, 0, tzinfo=ZoneInfo("America/Los_Angeles"))]
+
+            store1 = HistoryStore(
+                db_path=db_path,
+                snapshot_path=snap_path,
+                diary_dir=diary_dir,
+                now_fn=lambda: day1_time[0],
+            )
+            guidance1 = store1.ensure_today_diary()
+            day1_file = diary_dir / "2026-12-01.md"
+            self.assertTrue(day1_file.exists())
+            self.assertEqual(guidance1["today_date"], "2026-12-01")
+            initial_text = day1_file.read_text(encoding="utf-8")
+            self.assertIn("# Bitácora diaria — 2026-12-01", initial_text)
+
+            # Registrar conversación gratis (canned), voz e insultos escalados
+            store1.record_interaction(
+                user_id=101,
+                display_name="Gaston",
+                channel_id=55,
+                source="canned",
+                response_mode="canned",
+                user_input="hola",
+                bot_reply="Hola humano.",
+            )
+            store1.record_interaction(
+                user_id=101,
+                display_name="Gaston",
+                channel_id=55,
+                source="voice",
+                response_mode="normal",
+                user_input="veida que hora es",
+                bot_reply="Es hora de programar.",
+                model_used="gemini-3.1-flash-lite",
+            )
+            # 3 insultos del usuario 202 -> activa temp_ignore y humor irritated
+            for idx in range(3):
+                res = store1.record_insult(
+                    user_id=202,
+                    display_name="Troll",
+                    channel_id=55,
+                    insult_text=f"eres un tonto {idx}",
+                )
+            self.assertEqual(res["policy"], "temp_ignore")
+            self.assertEqual(res["mood"], "irritated")
+
+            # Reinicio en el mismo día (10 minutos después): conserva archivo y añade boot
+            day1_time[0] = day1_time[0] + timedelta(minutes=5)
+            store_same_day = HistoryStore(
+                db_path=db_path,
+                snapshot_path=snap_path,
+                diary_dir=diary_dir,
+                now_fn=lambda: day1_time[0],
+            )
+            recovered = store_same_day.ensure_today_diary()
+            same_day_text = day1_file.read_text(encoding="utf-8")
+            self.assertIn("Reinicio en el mismo día", same_day_text)
+            self.assertIn("Gaston", same_day_text)
+            self.assertIn("Troll", same_day_text)
+            self.assertEqual(recovered["mood"], "irritated")
+            self.assertTrue(any(r["user_id"] == "202" and r["policy"] == "temp_ignore" for r in recovered["active_rules"]))
+
+            should_ignore, policy, _ = store_same_day.evaluate_user_policy(202)
+            self.assertTrue(should_ignore)
+            self.assertEqual(policy, "temp_ignore")
+
+            # Verificar snapshot JSON y ranking de interlocutores
+            snapshot = json.loads(snap_path.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["top_interlocutors"][0]["user_id"], "101")
+            self.assertEqual(snapshot["top_interlocutors"][0]["total_interactions"], 2)
+            self.assertEqual(snapshot["totals"]["saved_quota_turns"], 1)
+
+            # Hidratación en AnswerService sin llamadas LLM
+            tracker = QuotaTracker(quota_file=base / "quota.json")
+            svc = AnswerService(quota_tracker=tracker, history_store=store_same_day)
+            self.assertIn((55, 101), svc._histories)
+            cue = store_same_day.build_prompt_cue()
+            self.assertLessEqual(len(cue), 240)
+            self.assertIn("irritated", cue)
+
+            # Día siguiente: crea 2026-12-02.md heredando estado de 2026-12-01
+            day2_time = datetime(2026, 12, 2, 8, 0, 0, tzinfo=ZoneInfo("America/Los_Angeles"))
+            store_day2 = HistoryStore(
+                db_path=db_path,
+                snapshot_path=snap_path,
+                diary_dir=diary_dir,
+                now_fn=lambda: day2_time,
+            )
+            guidance2 = store_day2.ensure_today_diary()
+            day2_file = diary_dir / "2026-12-02.md"
+            self.assertTrue(day2_file.exists())
+            self.assertIn("heredado_de_2026-12-01", day2_file.read_text(encoding="utf-8"))
+            self.assertEqual(guidance2["today_date"], "2026-12-02")
+
 
 if __name__ == "__main__":
     unittest.main()
