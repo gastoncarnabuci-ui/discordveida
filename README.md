@@ -1,53 +1,67 @@
-# Discord Answer Bot
+# V.E.I.D.A · Discord Answer Bot
 
-Bot de Discord en Python que responde en español con humor seco y sarcástico. Usa una personalidad original de supercomputadora de ciencia ficción; no imita a Ultrón ni a otro personaje.
+Bot de Discord en Python con personalidad original de supercomputadora sarcástica en español, soporte de voz con cifrado **DAVE E2EE**, herramientas optimizadas para **capa gratuita** y consola web en Node.js + React para monitorear cuotas, estado de ánimo, interlocutores, **Bitácora Diaria por fecha** e historial de Replit/Git.
 
 ## Qué hace
 
-- Responde a `/preguntar`.
-- También responde cuando lo mencionan o le responden en un mensaje.
-- Participa de vez en cuando en `#general`, con un límite para evitar spam.
-- Lee sus respuestas en voz alta si está conectado a una llamada.
-- Entra automáticamente cuando alguien con el rol `Owners:purple_heart:` se conecta; `/llamar` permite llamarlo manualmente y `/salir` lo desconecta.
-- `/escuchar` activa respuestas a lo que se dice en la llamada; `/callar` detiene la escucha. Solo Owners puede activar o parar esa función.
-- `/probarvoz` envía una frase corta para comprobar que el bot pueda hablar en el canal.
-- Publica en `#general` quién hizo que el bot entrara y a qué canal de voz se unió.
-- `/ayuda` muestra los comandos y sus funciones.
-- Mantiene un contexto breve separado por usuario y canal. El historial solo vive mientras el proceso está encendido.
-- Prioriza respuestas correctas y admite cuando no sabe. No tiene navegación web ni puede garantizar que cada respuesta sea correcta.
-- Evita pings involuntarios en las respuestas y limita la frecuencia de preguntas por usuario.
-- Usa Google Gemini (`gemini-4-hydrogen`) para responder y `gemini-3.8-flash-tts` con la voz `Leda` para generar voz juvenil y brillante.
+### Comandos e interacción en Discord
+- `/preguntar`: responde consultas de texto (y las lee en voz si el bot está conectado a una llamada).
+- Responde únicamente cuando lo **mencionan** o **responden** a uno de sus mensajes (sin auto-conversación libre en `#general`).
+- Reacciona con emojis usando una API/clave independiente cuando no hay prioridad de voz activa.
+- Voz en llamada (rol `Owners:purple_heart:` o configurable):
+  - Entrada automática cuando un Owner entra a un canal de voz, o manual con `/llamar` y `/salir`.
+  - `/escuchar` y `/callar`: activa o detiene la escucha del micrófono con compuerta DAVE (`SessionStatus.active`) y detector de palabra de activación (*Veida* / *Veidita*).
+  - `/probarvoz`: reproduce una frase corta de prueba.
+  - `/reiniciar`: reinicia el proceso del bot (solo Owners).
+- Suite adicional optimizada para **APIs gratuitas**:
+  - `/live` y `/traducirvoz`, `/buscar` (`google_search`), `/analizarurl` (`url_context`), `/mapa` (`google_maps`), `/pensar`, `/transcribir`, `/analizarimagen`, `/dueto`, `/dibujar`, `/musica`, `/animar`, `/mundo`, `/resolver`, `/investigar` y `/recordar` (`gemini-embedding-2`).
+- `/ayuda`: muestra la lista actualizada de comandos.
 
-## Configuración en Replit
+### Memoria persistente, estado de ánimo y Bitácora Diaria (0 costo extra de API)
+- **Bitácora Diaria por fecha (`data/diary/YYYY-MM-DD.md`)**:
+  - Al iniciar, verifica si existe el archivo del día; si no existe, lo crea automáticamente heredando el estado reciente del día anterior, y si ya existe (reinicio en el mismo día), lo conserva y sigue escribiendo sin sobrescribirlo.
+  - Registra interacciones relevantes, cómo respondió (`normal`, `canned`, `cached`, `backup_free`, `short`, `insult_penalty`, `ignored`), cambios de ánimo y reglas activas.
+  - Al reiniciar, lee de forma acotada las notas recientes y reglas del día para recuperar el tono y decidir si aplicar cooldown extendido o ignorar temporalmente a usuarios por insultos/spam repetitivo antes de consumir cuota de API.
+- **Motor determinístico de estado de ánimo**: calcula localmente el estado (`sarcastic_calm`, `engaged`, `playful`, `irritated`, `tired_quota`), energía e irritación (`0–100`) sin llamadas adicionales a LLMs.
+- **SQLite + Snapshot JSON**: persiste usuarios/interlocutores (`text_count`, `voice_count`, `insult_count`, afinidad y políticas), conversaciones y eventos de ánimo en `data/bot_history.db` y publica un resumen atómico en `data/bot_history_snapshot.json`.
 
-Los siguientes valores deben guardarse en **Secrets**, nunca en el código ni en archivos `.env`:
+### Panel Web de Diagnóstico e Historial (`server.mjs`)
+- **Bot Status & Quota**: estado del proceso, conexión de voz/DAVE, límites RPM, intervalos de espera y cuotas diarias restantes (`America/Los_Angeles`).
+- **Mood, Daily Diary & Social Pulse**: humor actual, entradas de la bitácora del día, top interlocutores (ranking con filtro interactivo por usuario) y cuota ahorrada gracias a respuestas pregrabadas/caché.
+- **Daily Diary, Conversations & Replit / Git History**: selector por fecha `YYYY-MM-DD`, búsqueda en vivo, pestañas (`All`, `Daily Diary`, `Conversations`, `Voice`, `Mood Shifts`, `Replit & Git`), lectura de `replit.md` y commits locales (o `GITHUB_REPO` público con caché `ETag` 304) y descarga portable en **Markdown** o **JSON**.
+- **Voice Diagnostics**: inspección de `TEMP_VOICE_STATE`, `TEMP_VOICE_DIAG` y `TEMP_RAW_PACKET_WINDOW` (ocultos en producción salvo `DEBUG_VOICE=1`).
 
-- `DISCORD_BOT_TOKEN`: token del bot creado en Discord Developer Portal.
-- `GEMINI_API_KEY`: clave de Google Gemini. Las solicitudes están sujetas a la cuota y facturación del proyecto asociado a esa clave.
+## Modelos y control de cuota gratuita
 
-Opcional:
+- **Texto / comprensión de voz**: `gemini-3.1-flash-lite` (respaldo: `gemini-4-hydrogen`).
+- **Síntesis de voz (TTS)**: `gemini-3.8-flash-lite-tts` (respaldo: `gemini-3.8-flash-tts`, voz `Charon`).
+- **Protección de cuota**: límites diarios configurables (`DAILY_TEXT_LIMIT=20`, `DAILY_TTS_LIMIT=10`), control por minuto (`5 RPM`), intervalos de espera (`35s`), caché TTS en disco/memoria, respuestas pregrabadas y caché semántica antes de llamar a Gemini, rotación automática de claves ante `429` y respaldo opcional gratuito con OpenRouter (`OPENROUTER_API_KEY`).
 
-- `VOICE_AUTOJOIN_ROLE_NAME`: nombre del rol autorizado para activar la entrada automática; por defecto `Owners:purple_heart:`.
-- `VOICE_AUTOJOIN_ROLE_ID`: opcional, ID del rol si prefieres una referencia estable al nombre.
-- `VOICE_ANNOUNCEMENT_CHANNEL_ID`: opcional, ID del canal de avisos. Si no se configura, el bot busca `#general`.
+## Configuración
 
-## Crear e invitar el bot
+Guarda tus credenciales en **Secrets** (nunca en el código) tomando `.env.example` como referencia:
 
-1. En Discord Developer Portal, crea una aplicación y añade un usuario de bot.
-2. Copia el token del bot directamente a Replit Secrets como `DISCORD_BOT_TOKEN`. No lo publiques ni lo pegues en un canal.
-3. En **Bot → Privileged Gateway Intents**, habilita **Message Content Intent** para que el bot pueda leer las preguntas de los mensajes que lo mencionan.
-4. En **OAuth2 → URL Generator**, selecciona los ámbitos `bot` y `applications.commands`.
-5. Dale solo los permisos necesarios: ver canales, enviar mensajes, leer el historial, usar comandos de aplicación y conectarse/hablar en canales de voz. Abre el enlace generado e invita el bot a tu servidor.
-6. Añade `GEMINI_API_KEY` en Replit Secrets.
+- **Requeridos**: `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`.
+- **Opcionales recomendados**:
+  - `GEMINI_BACKUP_API_KEYS` o `GEMINI_API_KEY_2..10`, `OPENROUTER_API_KEY`.
+  - Claves dedicadas por función: `GEMINI_TTS_API_KEY`, `GEMINI_LIVE_API_KEY`, `GEMINI_TOOLS_API_KEY`, `GEMINI_TRANSCRIBE_API_KEY`, `GEMINI_EMBEDDING_API_KEY`, `GEMINI_DECISIONS_API_KEY`, `GEMINI_REACTIONS_API_KEY`.
+  - Voz y canales: `VOICE_AUTOJOIN_ROLE_NAME`, `VOICE_AUTOJOIN_ROLE_ID`, `VOICE_ANNOUNCEMENT_CHANNEL_ID`, `DEBUG_VOICE=0`.
+  - Memoria, bitácora y sincronización: `BOT_HISTORY_DB`, `BOT_HISTORY_SNAPSHOT`, `BOT_DIARY_DIR`, `BOT_DIARY_TZ`, `GITHUB_REPO`.
 
-El rol y el canal de voz deben existir en el servidor. El bot también necesita permiso para enviar mensajes en `#general` y permisos de conectar/hablar en voz. Al activar `/escuchar`, el audio se envía a Gemini para procesarlo; el bot no guarda grabaciones localmente. Las solicitudes usan la cuota del proyecto asociado a `GEMINI_API_KEY`.
+### Permisos de Discord requeridos
+1. En Discord Developer Portal → **Bot → Privileged Gateway Intents**, activa **Message Content Intent**.
+2. En **OAuth2 → URL Generator**, selecciona `bot` y `applications.commands` con permisos para ver canales, enviar mensajes, leer historial, usar comandos y conectar/hablar en canales de voz.
 
-## Ejecutar
-
-El workflow **Discord Bot** mantiene el bot conectado. También puedes iniciarlo con:
+## Ejecutar y verificar
 
 ```bash
+# Bot de Discord (Python 3.11+)
 uv run python -m discord_bot
-```
 
-Los comandos se sincronizan directamente con cada servidor al iniciar para que aparezcan enseguida. No compartas ninguno de los tokens.
+# Panel web de diagnóstico e historial (puerto 3000)
+npm run dev
+
+# Compilación y verificación completa (UI + Python + tests)
+npm run build
+npm run lint
+```
