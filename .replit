@@ -7,3 +7,7 @@ channel = "stable-23_11"
 [unitTest]
 language = "python"
 runner = "unittest"
+
+[[ports]]
+localPort = 3000
+externalPort = 80
